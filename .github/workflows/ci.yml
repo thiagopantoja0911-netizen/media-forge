@@ -2,24 +2,166 @@ name: MediaForge CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/unific-media-20261116, feature/conexoes-mediaforge-primeiro, feature/frame-lab-chat-mcp-20261113, feat/reference-motion-quality, feat/mediaforge-cinematic-motion-audio-v2-20261112, feat/chat-only-creative-director-20261114, feat/mediaforge-chat-artifact-delivery-20261114, fix/mediaforge-audio-manifest-mismatch-20261115, fix/mediaforge-render-resilience-20261118]
   pull_request:
-    branches: [main]
+    branches: [main, migration/videos-secrets-to-mediaforge, feature/conexoes-mediaforge-primeiro, feat/forge-real-render-pipeline-20261111, feature/frame-lab-chat-mcp-20261113, feature/unific-media-20261116]
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install pinned Three.js dependencies
+        run: npm install --no-audit --no-fund
       - run: node --check src/job-schema.mjs
+      - run: node --check src/legacy-studio.mjs
+      - run: node --check src/creator-media.mjs
+      - run: node --check src/video-qa.mjs
+      - run: node --check scripts/check-cinematic-motion.mjs
+      - run: node --check src/motion/assets-validation.mjs
+      - run: node --check src/motion/cinematic-quality.mjs
+      - run: node --check src/motion/plan.mjs
+      - run: node --check src/motion/composer.mjs
+      - run: node --check src/cinematic-production-policy.mjs
+      - run: node --check src/cinematic-audio-mix.mjs
+      - run: node --check src/motion/cinematic-depth.mjs
+      - run: node --check src/motion/cinematic-effects.mjs
+      - run: node --check src/motion/captions.mjs
+      - run: node --check scripts/analyze-reference.mjs
+      - run: node --check src/creator-composer.mjs
+      - run: node --check src/studio.mjs
+      - run: node --check src/studio-api.mjs
+      - run: node --check scripts/import-salevo-studio.mjs
+      - run: node --check scripts/extract-creator-package.mjs
+      - run: node --check src/creator-package.mjs
       - run: node --check src/server.mjs
+      - run: node --check frame-lab/media-binaries.mjs
+      - run: node --check frame-lab/handler.mjs
+      - run: node --check frame-lab/server.mjs
+      - run: node --check frame-lab/analyze-node.mjs
+      - run: node --check scripts/verify-media-tools.mjs
+      - run: node --check src/remote-worker-server.mjs
+      - run: node --check src/video-artifact-delivery.mjs
+      - run: node --check src/remote-worker-client.mjs
+      - run: node --check src/creative-director.mjs
+      - run: node --check src/videos-secrets-mcp.mjs
       - run: node --check src/worker.mjs
       - run: node --check src/renderers/hyperframes.mjs
-      - run: node --check src/motion/premium-motion.js
-      - run: node --check src/motion/dynamic-motion-gate.mjs
-      - run: node --test test/job-schema.test.mjs test/premium-motion.test.mjs test/dynamic-motion-gate.test.mjs
-      - run: node scripts/prepare-motion-demo.mjs
+      - run: node --check src/render-recovery.mjs
+      - run: node --test test/*.test.mjs
       - run: npm run validate
+      - name: Validate reference motion composition
+        run: |
+          node scripts/compose-motion.mjs examples/motion/widget-study.json .mediaforge/motion-ci
+          npx --yes hyperframes@0.9.30 check .mediaforge/motion-ci --json
+      - name: Install FFmpeg for cinematic media smoke
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -n 1
+      - name: Install static FFmpeg and FFprobe
+        run: npm run media-tools:install
+      - name: Run cinematic V2 post-render QA smoke
+        timeout-minutes: 8
+        run: node scripts/check-cinematic-v2-ffmpeg.mjs
+      - name: Run Frame Lab full-frame analysis tests
+        run: npm run frame-lab:test
+      - name: Test cinematic motion playback with real media and audio
+        timeout-minutes: 8
+        run: |
+          node scripts/check-cinematic-motion.mjs .mediaforge/cinematic-ci
+          npx --yes hyperframes@0.9.30 check .mediaforge/cinematic-ci --json
+      - name: Install Chrome Headless Shell for HyperFrames snapshots
+        run: |
+          npx --yes @puppeteer/browsers install chrome-headless-shell
+          browser_path="$(find "$GITHUB_WORKSPACE" -type f -name chrome-headless-shell -print -quit)"
+          test -n "$browser_path"
+          echo "HYPERFRAMES_BROWSER_PATH=$browser_path" >> "$GITHUB_ENV"
+      - name: Check generated Forge Midjourney composition with HyperFrames
+        timeout-minutes: 6
+        run: node scripts/check-creator-composition.mjs
+      - name: Check local scene-media fixture composition and snapshots
+        timeout-minutes: 10
+        run: node scripts/check-creator-media-composition.mjs
+      - name: Upload Forge Midjourney review snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediaforge-creator-review-snapshots
+          path: ${{ runner.temp }}/mediaforge-creator-snapshots
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Verify public staging TLS, OAuth and access controls
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/unific-media-20261116'
+        run: node scripts/staging-health.mjs
+
+
+  windows-background:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: DPAPI isolated test (synthetic secret only)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $secure = ConvertTo-SecureString -String ('TEST-ONLY-' + ('X' * 40)) -AsPlainText -Force
+          $cipher = $secure | ConvertFrom-SecureString
+          $restored = ConvertTo-SecureString -String $cipher
+          $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($restored)
+          try {
+            $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+            if ($plain -ne ('TEST-ONLY-' + ('X' * 40))) { throw 'DPAPI roundtrip failed' }
+          } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+          Write-Output 'DPAPI synthetic roundtrip passed.'
+      - name: Parse Windows PowerShell 5.1 scripts
+        shell: powershell
+        run: |
+          $paths = @(
+            "desktop/run-worker.ps1",
+            "desktop/start-worker-background.ps1",
+            "desktop/connect-remote.ps1",
+            "desktop/install-worker.ps1",
+            "desktop/update-worker-safe.ps1",
+            "desktop/update-worker-auto.ps1",
+            "desktop/update-and-retry.ps1",
+            "desktop/prepare-worker-migration.ps1"
+          )
+          foreach ($path in $paths) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | Format-List | Out-String | Write-Error
+              exit 1
+            }
+            Write-Host "PowerShell 5.1 syntax OK: $path"
+          }
+
+          # Reproduce Windows PowerShell 5.1 native-stderr behavior with a harmless
+          # command. The runner must log stderr and inspect LASTEXITCODE, not abort.
+          $probe = Join-Path $env:TEMP "mediaforge-native-stderr-probe.cmd"
+          $probeLog = Join-Path $env:TEMP "mediaforge-native-stderr-probe.log"
+          [IO.File]::WriteAllLines(
+            $probe,
+            [string[]]@("@echo off", "echo synthetic stderr from Node 1>&2", "exit /b 7"),
+            [Text.Encoding]::ASCII
+          )
+          $previousPreference = $ErrorActionPreference
+          try {
+            $ErrorActionPreference = "Continue"
+            & $probe *>> $probeLog
+            $probeExitCode = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $previousPreference
+          }
+          if ($probeExitCode -ne 7) { throw "Native stderr probe lost LASTEXITCODE." }
+          if (-not (Select-String -LiteralPath $probeLog -Pattern "synthetic stderr from Node" -Quiet)) {
+            throw "Native stderr was not captured in the worker log."
+          }
+          Remove-Item -LiteralPath $probe,$probeLog -Force
+          Write-Host "PowerShell 5.1 native stderr handling OK."
+          $global:LASTEXITCODE = 0

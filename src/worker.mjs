@@ -2,10 +2,17 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { renderWithHyperFrames } from "./renderers/hyperframes.mjs";
+import { renderWithRemotion } from "./renderers/remotion.mjs";
+import { inspectRenderedVideo, inspectRenderedAudio } from "./video-qa.mjs";
+import { isCinematicV2Job } from "./cinematic-v2-gates.mjs";
+import { runCinematicV2RenderQa } from "./cinematic-render-qa.mjs";
 
 const dataDir = process.env.MEDIAFORGE_DATA_DIR ?? ".mediaforge";
 const jobsDir = join(dataDir, "jobs");
 const plansDir = join(dataDir, "plans");
+const projectsRoot = process.env.MEDIAFORGE_PROJECTS_DIR ?? join(dataDir, "projects");
+const workerStatusFile = join(dataDir, "worker-status.json");
+const workerId = process.env.MEDIAFORGE_WORKER_ID ?? randomUUID();
 const once = process.argv.includes("--once");
 const intervalMs = Number(process.env.MEDIAFORGE_POLL_MS ?? 1500);
 const rendererMode = process.env.MEDIAFORGE_RENDERER ?? "dry-run";
@@ -14,6 +21,14 @@ const maxRetries = Number.isFinite(configuredRetries) ? Math.max(0, Math.floor(c
 
 await mkdir(jobsDir, { recursive: true });
 await mkdir(plansDir, { recursive: true });
+
+async function writeWorkerStatus() {
+  await writeFile(workerStatusFile, JSON.stringify({
+    workerId,
+    renderer: rendererMode,
+    lastSeen: new Date().toISOString()
+  }) + "\n");
+}
 
 async function save(job) {
   job.updatedAt = new Date().toISOString();
@@ -33,14 +48,41 @@ async function nextQueuedJob() {
 }
 
 async function processJob(job) {
+  const cinematicV2 = isCinematicV2Job(job.metadata);
+  if (cinematicV2 && (rendererMode !== "hyperframes" || job.project.renderer !== "hyperframes")) {
+    throw Object.assign(new Error("Cinematic V2 requires the real HyperFrames renderer; dry-run/Remotion cannot complete this job."), {
+      code: "CINEMATIC_RENDERER_REQUIRED", retryable: false
+    });
+  }
   job.status = "processing";
   job.attempts = (job.attempts ?? 0) + 1;
   job.progress = 10;
   delete job.nextAttemptAt;
   await save(job);
 
-  if (rendererMode === "hyperframes" && job.project.renderer === "hyperframes") {
-    const result = await renderWithHyperFrames(job);
+  if (rendererMode === "hyperframes" && ["hyperframes","remotion"].includes(job.project.renderer)) {
+    const result = job.project.renderer === "remotion" ? await renderWithRemotion(job) : await renderWithHyperFrames(job);
+    if (cinematicV2) {
+      const cinematicQa = await runCinematicV2RenderQa({
+        outputPath: result.outputPath,
+        project: job.project,
+        projectDir: join(projectsRoot, job.project.sourceDir ?? job.id),
+        metadata: job.metadata,
+        motionReview: result.motionReview,
+        motionBlurApplied: result.motionBlurApplied === true
+      });
+      result.report = { ...cinematicQa, motionReview: result.motionReview ?? null };
+    } else {
+      const technicalQA = await inspectRenderedVideo(result.outputPath,
+        { ...job.project, width: result.motionReview?.width, height: result.motionReview?.height },
+        job.metadata?.expectsAudio === true || result.motionReview?.expectsAudio === true);
+      if (technicalQA.status === "failed") throw Object.assign(new Error(technicalQA.issues.join("; ")), { code: "VIDEO_TECHNICAL_QA_FAILED", retryable: false });
+      const audioQA = job.metadata?.productionMode === "cinematic" ? await inspectRenderedAudio(result.outputPath) : null;
+      if(audioQA && audioQA.status !== "passed") throw Object.assign(
+        new Error("Cinematic audio QA failed: " + audioQA.issues.join("; ")),
+        {code:"AUDIO_MIX_QA_FAILED",retryable:false});
+      result.report = { technicalQA, audioQA, motionReview: result.motionReview, artisticQA: "pending-user-review" };
+    }
     job.status = "completed";
     job.progress = 100;
     job.result = result;
@@ -83,13 +125,14 @@ async function processJob(job) {
 }
 
 async function loop() {
+  await writeWorkerStatus();
   const job = await nextQueuedJob();
   if (job) {
     try {
       await processJob(job);
     } catch (error) {
-      job.error = { message: error.message, code: error.code ?? "RENDER_FAILED" };
-      if ((job.attempts ?? 0) <= maxRetries) {
+      job.error = { message: error.message, code: error.code ?? "RENDER_FAILED", diagnostics: error.diagnostics ?? null };
+      if (error.retryable !== false && (job.attempts ?? 0) <= maxRetries) {
         job.status = "queued";
         job.progress = 0;
         job.nextAttemptAt = new Date(Date.now() + intervalMs).toISOString();

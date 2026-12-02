@@ -1,7 +1,16 @@
-import { access, mkdir, readFile } from "node:fs/promises";
-import { enforceDynamicMotionPlan } from "../motion/dynamic-motion-gate.mjs";
-import { spawn } from "node:child_process";
+import { access, mkdir } from "node:fs/promises";
+import { inspectMotionProject } from "../motion/preflight.mjs";
+import { runSupervisedCommand } from "../supervised-command.mjs";
+import {percentageFromFrames} from "../render-watchdog.mjs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  buildHyperFramesRenderEnvironment,
+  collectRenderResources,
+  isRecoverableRenderFailure,
+  renderRetryDelayMs,
+  resolveRenderMaxAttempts,
+  shouldResumeHyperFramesSegments
+} from "../render-recovery.mjs";
 
 const projectsRoot = resolve(process.env.MEDIAFORGE_PROJECTS_DIR ?? ".mediaforge/projects");
 const outputRoot = resolve(process.env.MEDIAFORGE_OUTPUT_DIR ?? ".mediaforge/outputs");
@@ -31,47 +40,64 @@ function quoteWindowsArg(value) {
   return '"' + text.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/g, "$1$1") + '"';
 }
 
-function run(command, args, cwd) {
-  return new Promise((resolvePromise, reject) => {
-    const isWindowsCmd = process.platform === "win32" && command.toLowerCase().endsWith(".cmd");
-    const spawnCommand = isWindowsCmd ? (process.env.ComSpec ?? "cmd.exe") : command;
-    const spawnArgs = isWindowsCmd
-      ? ["/d", "/s", "/c", [command, ...args].map(quoteWindowsArg).join(" ")]
-      : args;
-    const child = spawn(spawnCommand, spawnArgs, {
-      cwd,
-      shell: false,
-      windowsHide: true,
-      env: { ...process.env, CI: "1" }
-    });
+export function summarizeCheck(stdout) {
+  try {
+    const report = JSON.parse(stdout);
+    const findings = [];
+    function visit(value) {
+      if (!value || typeof value !== "object") return;
+      if (value.severity === "error" && value.message) findings.push([value.code, value.selector, value.message].filter(Boolean).join(": "));
+      for (const entry of Object.values(value)) if (typeof entry === "object") visit(entry);
+    }
+    visit(report);
+    return [...new Set(findings)].slice(0, 8).join("; ");
+  } catch { return ""; }
+}
 
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-
-    child.on("error", reject);
-    child.on("close", (code, signal) => {
-      if (code === 0) return resolvePromise({ stdout, stderr });
-      const error = new Error(
-        "HyperFrames exited with " + (signal ? "signal " + signal : "code " + code)
-        + (stderr.trim() ? ": " + stderr.trim().slice(-2000) : "")
-      );
-      error.code = "HYPERFRAMES_FAILED";
-      error.exitCode = code;
-      reject(error);
-    });
-  });
+function run(command,args,cwd,diagnosticBase,options={}){
+  return runSupervisedCommand(command,args,cwd,diagnosticBase,{...options,summarizeCheck});
 }
 
 function cliArgs(command, action, ...args) {
-  if (command.toLowerCase().endsWith("hyperframes") || command.toLowerCase().endsWith("hyperframes.cmd")) {
+  const lower = command.toLowerCase();
+  const isNpx = /(?:^|[\\/])npx(?:\.cmd)?$/.test(lower);
+  if (isNpx) {
+    const version = process.env.HYPERFRAMES_VERSION?.trim();
+    const packageSpec = version ? "hyperframes@" + version : "hyperframes";
+    return ["--yes", packageSpec, action, ...args];
+  }
+  if (lower.endsWith("hyperframes") || lower.endsWith("hyperframes.cmd")) {
     return [action, ...args];
   }
   return ["hyperframes", action, ...args];
 }
 
-export async function renderWithHyperFrames(job) {
+function addOption(args, name, value) {
+  if (value === undefined || value === null || value === "") return;
+  args.push("--" + name, String(value));
+}
+
+export function renderArgs(job, outputPath, { resume = false } = {}) {
+  const args = ["render", "-o", outputPath];
+  addOption(args, "resolution", job.project.resolution);
+  addOption(args, "fps", job.project.fps);
+  addOption(args, "quality", job.project.quality);
+  addOption(args, "workers", job.project.workers);
+  if (job.project.browserGpu === false) args.push("--no-browser-gpu");
+  if (job.project.browserGpu === true) args.push("--browser-gpu");
+  // Keep compatibility with the validated cinematic fork installed on the worker.
+  if ((job.metadata?.kind === "cinematic-3d" && job.metadata?.motionBlur?.enabled === true) || (job.metadata?.productionMode === "cinematic" && job.metadata?.cinematicPolicyVersion === "v2")) {
+    if (!process.env.HYPERFRAMES_BIN?.toLowerCase().endsWith("hyperframes.cmd")) {
+      throw new Error("Cinematic V2/3D requires the validated local HyperFrames fork with shutter capture");
+    }
+    args.push("--cinematic-motion-blur");
+  }
+  if (resume) args.push("--resume");
+  return args;
+}
+
+export async function renderWithHyperFrames(job, { onProgress = async () => {},signal=null } = {}) {
+  if(signal?.aborted)throw Object.assign(new Error("Render cancelado"),{code:"JOB_CANCELLED",retryable:false});
   const sourceDir = job.project.sourceDir;
   if (!sourceDir || isAbsolute(sourceDir) || sourceDir.split(/[\\/]/).includes("..")) {
     const error = new Error("project.sourceDir is required and must be relative to MEDIAFORGE_PROJECTS_DIR");
@@ -87,27 +113,10 @@ export async function renderWithHyperFrames(job) {
   }
 
   await access(join(projectDir, "index.html"));
-
-  // Gate is opt-in per stored job field for backward compatibility with jobs
-  // queued before the new API default was introduced.
-  let motionReport = null;
-  if (job.project.motionProfile === "dynamic-motion-v1") {
-    let plan;
-    try { plan = JSON.parse(await readFile(join(projectDir, "motion-plan.json"), "utf8")); }
-    catch (cause) {
-      const error = new Error("dynamic-motion-v1 requires a valid motion-plan.json in the project folder");
-      error.code = "DYNAMIC_MOTION_PLAN_REQUIRED";
-      error.cause = cause;
-      throw error;
-    }
-    motionReport = enforceDynamicMotionPlan(plan);
-    if (Math.abs(plan.durationSeconds - job.project.durationSeconds) > 0.04) {
-      const error = new Error("motion plan duration differs from requested output duration");
-      error.code = "DYNAMIC_MOTION_PLAN_DURATION_MISMATCH";
-      throw error;
-    }
-  }
+  const motionReview = await inspectMotionProject(projectDir, job.project);
   await mkdir(outputRoot, { recursive: true });
+  const diagnosticsDir = join(projectDir, ".mediaforge-diagnostics");
+  await mkdir(diagnosticsDir, { recursive: true });
 
   const outputName = job.project.outputName ?? job.id + ".mp4";
   if (!outputName || isAbsolute(outputName) || outputName.includes("/") || outputName.includes("\\") || outputName.includes("..")) {
@@ -119,14 +128,93 @@ export async function renderWithHyperFrames(job) {
   const outputPath = join(outputRoot, outputName);
   const command = commandForPlatform();
 
-  const lint = await run(command, cliArgs(command, "lint", projectDir, "--json"), projectDir);
-  const render = await run(command, cliArgs(command, "render", "-o", outputPath), projectDir);
+  let preflight = null;
+  if (job.project.preflight !== false || motionReview) {
+    try {
+      await onProgress(24, "Executando auditoria completa HyperFrames, incluindo craft pass");
+      preflight = await run(command, cliArgs(command, "check", projectDir, "--json"), projectDir, join(diagnosticsDir, "check"),{signal});
+      await onProgress(36, "Auditoria HyperFrames aprovada");
+    } catch (error) {
+      error.code = "HYPERFRAMES_PREFLIGHT_FAILED";
+      error.retryable = false;
+      throw error;
+    }
+  }
+  const maxAttempts = resolveRenderMaxAttempts(process.env);
+  const segmented = shouldResumeHyperFramesSegments(buildHyperFramesRenderEnvironment(process.env, 1));
+  let render = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if(signal?.aborted)throw Object.assign(new Error("Render cancelado"),{code:"JOB_CANCELLED",retryable:false});
+    const renderEnv = buildHyperFramesRenderEnvironment(process.env, attempt);
+    const attemptDiagnostics = join(
+      diagnosticsDir,
+      attempt === 1 ? "render" : "render-attempt-" + attempt
+    );
+    const totalFrames=Math.max(1,Math.ceil(Number(job.project.durationSeconds||15)*Number(job.project.fps||60)));
+    let lastPublishedAt=0,lastPublishedPct=-1;
+    const onVerifiedFrame=({framesCompleted,totalFrames:observedTotal})=>{
+      const progress=percentageFromFrames(framesCompleted,observedTotal);
+      const now=Date.now();
+      if(progress===lastPublishedPct && now-lastPublishedAt<5000)return;
+      lastPublishedAt=now;lastPublishedPct=progress;
+      return onProgress(progress,"HyperFrames: "+framesCompleted+"/"+observedTotal+" quadros capturados",{
+        phase:"capturing",renderAttempt:attempt,framesCompleted,totalFrames:observedTotal
+      });
+    };
+    await onProgress(
+      40,
+      attempt === 1
+        ? "Captura iniciada; aguardando telemetria de quadros reais"
+        : "Nova tentativa " + attempt + "/" + maxAttempts + " com segmentos menores",
+      {phase:"capturing",renderAttempt:attempt,framesCompleted:0,totalFrames}
+    );
+
+    try {
+      render = await run(
+        command,
+        cliArgs(command, ...renderArgs(job, outputPath, { resume: segmented })),
+        projectDir,
+        attemptDiagnostics,
+        {env:renderEnv,phase:"render",totalFrames,onVerifiedFrame,signal}
+      );
+      break;
+    } catch (error) {
+      const resources = await collectRenderResources(outputRoot);
+      error.diagnostics = {
+        ...(error.diagnostics ?? {}),
+        attempt,
+        maxAttempts,
+        resources
+      };
+      const recoverable = isRecoverableRenderFailure(error);
+      error.recoverable = recoverable;
+      error.retryable = recoverable && attempt < maxAttempts;
+      error.retryAttempts = attempt;
+
+      if (!error.retryable) throw error;
+
+      const delay = renderRetryDelayMs(attempt);
+      await onProgress(
+        42,
+        "Captura interrompida sem progresso. Preservando segmentos e tentando novamente em " +
+          Math.round(delay / 1000) + " segundos."
+      );
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, delay));
+    }
+  }
+
+  if (!render) throw new Error("HyperFrames encerrou sem resultado de renderização.");
+  await onProgress(92, "Render concluído; verificando o MP4");
 
   return {
     mode: "hyperframes-cli",
-    motionReport,
     outputPath,
-    lint: lint.stdout.trim() || null,
-    renderLog: render.stdout.trim() || null
+    motionReview,
+    diagnosticsDir,
+    preflight: preflight?.stdout.trim() || null,
+    renderLog: render.stdout.trim() || null,
+    motionBlurApplied:((job.metadata?.kind==="cinematic-3d"&&job.metadata?.motionBlur?.enabled===true)||(job.metadata?.productionMode==="cinematic"&&job.metadata?.cinematicPolicyVersion==="v2")),
+    motionBlurShutterAngle:((job.metadata?.kind==="cinematic-3d"&&job.metadata?.motionBlur?.enabled===true)||(job.metadata?.productionMode==="cinematic"&&job.metadata?.cinematicPolicyVersion==="v2"))?180:null
   };
 }

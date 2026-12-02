@@ -2,27 +2,58 @@
 
 Orquestrador local para criação de áudio e vídeo a partir de prompts enviados pelo ChatGPT.
 
+## Plano mestre — Cinematográfico V2
+
+O plano oficial do projeto está em [MediaForge V2 — Plano Mestre](docs/MEDIAFORGE_V2_MASTER_PLAN.md). Ele organiza as cinco etapas, os 40 requisitos, os critérios de homologação, a limpeza segura do repositório e os gates de publicação.
+
+**Regra de aceitação:** um render técnico concluído ou um smoke test 3D isolado não equivale a um filme cinematográfico aprovado. O piloto de aceitação deve ter 15–25 segundos, narrativa completa, footage real/licenciado, narração, trilha, sound design, legendas e revisão humana.
+
+O padrão visual obrigatório está em [Padrão de produção cinematográfica](docs/MEDIAFORGE_CINEMATIC_PRODUCTION_STANDARD.md); os 40 controles executáveis estão em [Implementação da política V2](docs/CINEMATIC_POLICY_V2_IMPLEMENTATION.md).
+
+## Editor de Cortes — 100% online
+
+`/cortes` é um editor de vídeo por cortes que renderiza **no próprio servidor** (ffmpeg), sem o worker Windows: upload de clipes, timeline com entrada/saída, dividir, reordenar, velocidade, faixas de música/SFX/voz com fade e volume, prévia no navegador e MP4 1080p. Também tem 12 ferramentas MCP `cut_*` para montar e renderizar pelo chat. Detalhes em [docs/CORTES_ONLINE.md](docs/CORTES_ONLINE.md).
+
 ## Visão
 
 ChatGPT transforma o prompt em um job estruturado. O MediaForge recebe o prompt e os arquivos HyperFrames, valida o projeto, coloca na fila e entrega a execução ao worker local.
 
-Fluxo-alvo:
+Fluxo:
 
-ChatGPT → MediaForge Orchestrator → MediaForge Local Worker → HyperFrames / VoiceStudio / FilmCraft → arquivos locais
+ChatGPT → MediaForge MCP/API → MediaForge Local Worker → HyperFrames → arquivos locais
+
+VoiceStudio, ArtCraft, LightCraft, FilmCraft e OpenWhispr têm papéis de preparação/pós-produção descritos em [integrações](docs/SOURCE_INTEGRATIONS.md). A presença dos arquivos desses projetos não significa que seus motores estejam conectados.
+
+## Motion a partir de referências
+
+O compositor adicional aceita cenas de tipografia, widgets com estados, produto, colagem e fechamento. Os eventos são definidos por quadros; efeitos sonoros apontam para ações visíveis. Veja o [fluxo e contrato](docs/MOTION_WORKFLOW.md) e a [análise dos dez vídeos](docs/references/ANALYSIS.md).
+
+```sh
+npm run motion:compose -- examples/motion/widget-study.json .mediaforge/widget-study
+npm test
+```
+
+O comando gera um projeto editável e um payload para a fila. O exemplo é um estudo visual sem áudio; a aprovação artística permanece pendente. O worker valida o plano e preserva os relatórios completos do HyperFrames. As novas rotas autenticadas `/api/studio/motion/compose` e `/api/studio/motion/render` usam o mesmo fluxo de execução.
 
 ## Estado atual
 
-O repositório já contém:
+O repositório contém:
+
+- servidor OAuth 2.1 com PKCE e registro dinâmico;
+- painel web de configuração e administração;
+- estado persistente protegido com hashes;
+- scripts de instalação e execução do worker Windows;
 
 - API HTTP local;
+- endpoint MCP compatível com Vídeos Secrets;
 - contrato de job validável;
-- recebimento de projectFiles com index.html, composições e assets;
-- contrato OpenAPI em openapi.yaml para a futura camada de plugin/MCP;
+- recebimento de `projectFiles` e `project_files`;
 - fila persistente em disco;
-- worker em modo dry-run;
-- adapter inicial real para HyperFrames CLI;
+- worker em modo dry-run ou HyperFrames real;
+- heartbeat do worker;
 - retries limitados para falhas do renderer;
-- testes automatizados e CI.
+- contrato OpenAPI;
+- bridge documentada para a migração do Vídeos Secrets.
 
 O modo dry-run continua sendo o padrão. Ele valida o fluxo e gera um plano sem consumir tempo de renderização.
 
@@ -42,55 +73,42 @@ Por padrão, a API escuta em http://127.0.0.1:8787.
 Para ativar o renderer real:
 
     set MEDIAFORGE_RENDERER=hyperframes
+    set HYPERFRAMES_VERSION=0.9.25
     npm run worker
 
-Para expor a API a um plugin/MCP, use o contrato openapi.yaml e mantenha o serviço protegido por uma ponte local autenticada. Não exponha a porta diretamente à internet.
+O job pode definir `resolution` (`1080p`, `1440p`, `4k` ou presets por orientação), `fps` (1–240 ou racional como `30000/1001`), `quality` (`draft`, `looks`, `standard`, `high` ou `delivery`), `workers`, `browserGpu` e `preflight`. O worker executa `hyperframes check --json --no-craft` antes do render por padrão.
+
+Para habilitar o MCP em uma máquina exposta, configure:
+
+    MEDIAFORGE_REQUIRE_AUTH=true
+    MEDIAFORGE_MCP_TOKEN=<token-longo-e-aleatorio>
+
+O serviço local não deve ser exposto diretamente à internet sem uma ponte autenticada.
 
 ## Job enviado pelo ChatGPT
 
-O endpoint POST /v1/jobs aceita o prompt e projectFiles no mesmo payload. projectFiles deve incluir index.html e pode conter até 80 arquivos, com limite total de 24 MB.
+O endpoint `POST /v1/jobs` aceita o prompt e `projectFiles` no mesmo payload. O endpoint `POST /mcp` oferece as ferramentas `create_video`, `renderer_status`, `list_videos` e `get_video`.
 
-Exemplo:
-
-    {
-      "prompt": "Crie um vídeo vertical de 15 segundos com tipografia cinética.",
-      "project": {
-        "title": "Teste MediaForge",
-        "durationSeconds": 15,
-        "aspectRatio": "9:16",
-        "outputs": ["video"],
-        "renderer": "hyperframes"
-      },
-      "projectFiles": [
-        {
-          "path": "index.html",
-          "content": "<!doctype html>..."
-        },
-        {
-          "path": "compositions/main.html",
-          "content": "<!doctype html>..."
-        }
-      ]
-    }
-
-Os arquivos são materializados em MEDIAFORGE_PROJECTS_DIR/<job-id> e o worker renderiza a pasta do job. Assets binários podem ser enviados em contentBase64.
+`projectFiles` deve incluir `index.html` e pode conter até 80 arquivos, com limite total de 24 MB. Assets binários podem ser enviados em `contentBase64`.
 
 ## API
 
-POST /v1/jobs cria um job e retorna o ID.
+- `POST /v1/jobs` cria um job.
+- `GET /v1/jobs` lista jobs.
+- `GET /v1/jobs/:id` retorna estado, progresso, erro e artefatos.
+- `POST /mcp` expõe o contrato MCP compatível com Vídeos Secrets.
+- `GET /health` retorna o estado do orquestrador e do worker.
 
-GET /v1/jobs/:id retorna estado, progresso, erro e artefatos.
+## Migração do Vídeos Secrets
 
-GET /health retorna o estado do orquestrador.
+A branch `migration/videos-secrets-to-mediaforge` contém a primeira etapa da migração. O serviço antigo continua sendo o renderer de produção até que um teste real confirme o worker MediaForge, o MCP, o MP4 local e o rollback.
 
-## Próximas etapas
+Veja:
 
-1. Criar um template HyperFrames validado para o MediaForge.
-2. Conectar geração de voz e narração.
-3. Adicionar geração/seleção de assets visuais.
-4. Adicionar montagem FilmCraft e presets profissionais.
-5. Criar a ponte MCP/plugin do MediaForge para o ChatGPT.
-6. Adicionar preview, cache, métricas e exportação multi-formato.
+- `docs/VIDEOS_SECRETS_BRIDGE.md`
+- `docs/VIDEOS_SECRETS_MIGRATION.md`
+- `docs/MEDIAFORGE_DEPLOYMENT.md`
+- `docs/UPSTREAM_UPDATES.md`
 
 ## Segurança operacional
 
@@ -98,10 +116,16 @@ GET /health retorna o estado do orquestrador.
 - O job aceita somente paths relativos e limita arquivos/projeto.
 - Tokens e chaves ficam fora do Git.
 - Jobs e assets devem ser tratados como dados não confiáveis.
-- Projetos de terceiros serão integrados por adaptadores versionados e revisados.
+- O `private/config.php` e o estado do Hostinger não são migrados para o repositório.
 
-## Dynamic Motion (padrão para novos vídeos HyperFrames)
+## Forge Midjourney
 
-O perfil `dynamic-motion-v1` impede que o MediaForge aceite novos jobs de vídeo que só tenham slides, fades e brilho de fundo. O POST `/v1/jobs` requer `motion-plan.json` junto de `index.html`, com 3 camadas, 2 movimentos de câmera/10s, 2 transições causais/10s, eventos significativos (fora de glow de fundo) e nenhum trecho ocioso superior a 0,8s (exceto pausas de leitura explicitadas). A validação acontece também antes do renderer.
+O Forge Midjourney está disponível em `/studio` após autenticação no painel. Ele permite criar briefings, três ganchos, storyboard de cinco cenas, prévia ilustrativa e exportação JSON/TXT. O botão Gerar pacote HyperFrames envia o briefing e os arquivos de áudio opcionais (locução e trilha) ao endpoint autenticado `POST /api/studio/compose` e baixa um pacote editável, sem criar jobs. A locução pode ser exportada do VoiceStudio; o VoiceStudio continua independente.
 
-Use `examples/dynamic-motion-plan.json` como base e `docs/DYNAMIC_MOTION_DEFAULT.md` para a regra completa. Para filme estático, contemplativo ou acessível, declarar `project.motionProfile="study"` e justificar no projeto. Jobs antigos sem `motionProfile` mantêm compatibilidade na etapa do worker; somente jobs novos da API recebem o default dinâmico. A validação é estrutural e **não substitui inspeção dos frames e revisão artística após render**. O código no repositório só passa a valer no worker Windows após deploy/sincronização.
+A importação do JSON v1 legado é compatível com os rascunhos exportados manualmente de `video.salevo.site/studio/`. O armazenamento local novo usa uma chave separada para não sobrescrever dados do domínio antigo.
+
+**Limite atual:** gera uma composição editorial tipográfica HyperFrames de protótipo, com cinco cenas, uma faixa de legendas e quatro transições; pode empacotar locução/trilha fornecidas pelo usuário, mas ainda não inclui mídia específica do assunto nem efeitos sonoros por cena. O pacote é marcado `renderReady=false` e não pode ser enviado diretamente à fila. A geração de mídia só será ativada depois da validação de áudio e QA no Worker Windows. Consulte `docs/CREATOR_STUDIO.md` e `docs/MIGRATION_SALEVO_CREATOR.md`.
+
+## Limpeza final da migração
+
+A remoção do hub antigo e de integrações do Secrets só poderá acontecer depois dos testes e backups definidos em `docs/FINAL_CLEANUP_GATE.md`. O Browser MCP, o domínio pai `salevo.site` e o portal `secretssystem.online` são recursos independentes e ficam fora da limpeza do Creator Video.
