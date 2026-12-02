@@ -114,17 +114,6 @@ test("setup-token password reset changes only admin password and invalidates old
     });
     assert.equal(adminStatus.response.status, 200);
 
-    const mcpStatus = await jsonRequest(base, "/v1/jobs", "GET", undefined, {
-      authorization: "Bearer " + mcpToken
-    });
-    assert.equal(mcpStatus.response.status, 200);
-
-    const workerClaim = await jsonRequest(base, "/v1/worker/claim", "POST", {
-      workerId: "reset-test-worker"
-    }, {
-      authorization: "Bearer " + workerToken
-    });
-    assert.equal(workerClaim.response.status, 200);
   } finally {
     server.kill("SIGTERM");
     await rm(root, { recursive: true, force: true });

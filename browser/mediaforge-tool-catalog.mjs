@@ -36,21 +36,16 @@ export function composeUnifiedMediaTools(browserTools, mediaTools) {
  * Stable version for the combined Browser + Editor MCP catalog. Reconnection
  * must discover this catalog, not the older Browser-only/legacy-media snapshot.
  */
-export const UNIFIED_MCP_CATALOG_VERSION = "0.10.0";
+export const UNIFIED_MCP_CATALOG_VERSION = "0.11.0";
 export const EDITOR_MCP_TOOL_NAMES = Object.freeze([
-  "create_editor_homologation_project",
-  "create_editor_project",
-  "get_editor_project",
-  "edit_editor_project",
-  "edit_editor_timeline",
-  "upload_editor_layer_asset",
-  "review_editor_preview",
-  "render_editor_project",
-  "upload_editor_asset",
-  "apply_editor_style_preset",
-  "get_editor_style_dna",
-  "list_editor_style_presets",
-  "sync_editor_beats"
+  "cut_status",
+  "cut_list_media",
+  "cut_create_project",
+  "cut_get_project",
+  "cut_update_project",
+  "cut_render",
+  "cut_get_render",
+  "cut_auto_captions"
 ]);
 
 export function inspectUnifiedMediaCatalog(browserTools, mediaTools) {

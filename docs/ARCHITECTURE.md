@@ -1,71 +1,38 @@
-# MediaForge architecture
+# Arquitetura
 
-## Product boundary
+```
+unific-media-entry.mjs
+├── browser/                 conector Unific (OAuth, controle do Chrome e do desktop, relay MCP)
+└── src/server.mjs           MediaForge
+    ├── /cortes, /api/cut/*  src/cut/
+    │   ├── cut-store.mjs        mídias, projetos e renders (JSON em disco), validação
+    │   ├── cut-render.mjs       fila de render: segmentos → concat → mixagem e camadas
+    │   ├── cut-overlays.mjs     texto, legenda e glow em ASS (libass); imagens via overlay
+    │   ├── cut-keyframes.mjs    estados, interpolação e expressões ffmpeg por partes
+    │   ├── cut-captions.mjs     Whisper + Silero VAD (sherpa-onnx) para legendas
+    │   ├── cut-beats.mjs        BPM e batidas
+    │   ├── cut-sfx.mjs          biblioteca de efeitos sonoros sintetizados
+    │   ├── cut-http.mjs         rotas, uploads em blocos, Range, links assinados
+    │   └── cut-mcp.mjs          ferramentas cut_*
+    ├── /frame-lab           análise de referências (sem render)
+    ├── /mcp                 MCP (plan_video_from_brief, frame_lab_*, cut_*)
+    ├── /oauth/*             OAuth 2.1 + PKCE
+    └── /, /dashboard        painel de administração
+```
 
-MediaForge is the orchestration layer. It converts a natural-language prompt and project files into a reproducible media job and delegates each stage to a local adapter.
+## Render
 
-## Target pipeline
+1. **Segmentos.** Cada clipe vira um segmento `.mkv`, com número exato de quadros. Nesta etapa entram enquadramento, câmera (zoom, pan e giro), tremida, motion blur, filtro de cor e transições.
+2. **Junção.** Os segmentos são juntados com concat demuxer, em cópia de stream.
+3. **Final.** O áudio dos clipes é mixado com as faixas de música, SFX e voz. As imagens entram via `overlay` e os textos e legendas via `ass`; o vídeo só é recodificado quando há camadas. QA automático no fim.
 
-1. Prompt intake
-2. Structured job creation
-3. Project file materialization
-4. Job validation
-5. Asset planning or generation
-6. Voice and audio preparation
-7. HyperFrames composition
-8. Quality gate
-9. FilmCraft post-production
-10. Local export
-11. Status and artifact reporting
+Todo ffmpeg roda com uma thread por etapa, porque o limite de threads da conta (CloudLinux LVE) derruba o libx264.
 
-## ChatGPT job contract
+## Legendas
 
-The orchestrator sends one JSON payload containing:
+1. A fala da timeline (som dos clipes e faixas de voz) é mixada em 16 kHz mono.
+2. O Silero VAD separa as frases.
+3. O Whisper (int8, uma thread) transcreve cada frase.
+4. As palavras são distribuídas dentro do trecho de cada frase pelo número de caracteres.
 
-- prompt;
-- project metadata;
-- projectFiles, including index.html and compositions;
-- optional voice instructions;
-- optional assets and metadata.
-
-The server materializes the project under a per-job directory and never accepts absolute paths or parent-directory traversal.
-
-## Adapters
-
-### HyperFrames
-
-Responsible for deterministic motion graphics, product UI, typography, transitions and timeline composition.
-
-### VoiceStudio
-
-Responsible for voice generation, cloning, narration, dubbing and transcription. Its output becomes an audio asset with duration and loudness metadata.
-
-### FilmCraft
-
-Responsible for final edit, audio mix, color, captions and export. It should receive a render plan and intermediate assets, not an unvalidated prompt.
-
-### Open-Higgsfield-AI
-
-Optional asset-generation adapter for scenes that need generated images, video clips or lip sync. Generated assets must be cached and recorded in the job manifest.
-
-## Quality gates
-
-Every job should be checked before expensive rendering:
-
-- duration and aspect ratio;
-- safe margins for text;
-- first-frame visibility;
-- timeline starts at t=0;
-- asset paths are local and allowed;
-- audio duration matches or intentionally exceeds the composition;
-- voice and music loudness are normalized;
-- required codecs are available;
-- final resolution and bitrate match the selected preset.
-
-## Local execution
-
-The local worker is the only component allowed to touch the user's media folders. The orchestrator stores manifests and status; it should not require cloud storage for the final MP4.
-
-## Creator Studio
-
-The authenticated `/studio` route provides briefing and storyboard planning. It stores drafts in browser localStorage and exports the legacy v1 JSON shape for manual backup/import. It is intentionally isolated from job creation: only a validated HyperFrames composition with local assets and a reviewed audio track may be submitted to the render queue.
+Os modelos são baixados do GitHub do sherpa-onnx no primeiro uso, para `MEDIAFORGE_DATA_DIR/cut/models`.

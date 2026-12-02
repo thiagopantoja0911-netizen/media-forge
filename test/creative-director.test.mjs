@@ -49,11 +49,10 @@ test("reject empty requests, unsupported goals and malformed claim objects",()=>
  assert.throws(()=>planFromShortBrief({brand:"Empresa",idea:"Ideia para uma empresa",claims:[{x:"x"}]}),/CLAIM_INVALID/);
  assert.throws(()=>inferGoal("ideia","invalid"),/GOAL_UNSUPPORTED/);
 });
-test("MCP tool offers concise contract with existing video tools preserved",()=>{
+test("MCP tool offers concise contract alongside the online editor tools",()=>{
  const names=VIDEOS_SECRETS_TOOLS.map(x=>x.name);
  assert.ok(names.includes("plan_video_from_brief"));
- assert.ok(names.includes("create_video"));
- assert.ok(names.includes("create_motion_video"));
- assert.ok(names.includes("renderer_status"));
+ assert.ok(names.includes("cut_render"));
+ assert.ok(!names.includes("create_video")); // worker-only tools were retired
  assert.equal(VIDEOS_SECRETS_TOOLS.find(x=>x.name==="plan_video_from_brief").inputSchema.required.length,2);
 });

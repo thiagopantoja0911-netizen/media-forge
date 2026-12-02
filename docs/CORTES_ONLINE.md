@@ -43,6 +43,20 @@ O motion pesado (HyperFrames, Remotion, 3D) continua precisando de Chrome e, por
 - **Transições de entrada** por clipe: passagem pelo preto, passagem pelo branco e flash, com duração de 0,05 a 1 s.
 - **Biblioteca de SFX:** 16 efeitos sintetizados pelo próprio ffmpeg na primeira inicialização, sem licença de terceiros: whoosh, swipe, pop, clique, tick, ding, brilho, notificação, boom, impacto, riser, câmera, digitação e moeda. Aparecem na aba SFX e em `cut_list_media` com `library: true`.
 
+## Recursos de movimento (fase 2)
+
+- **Keyframes** em textos e imagens: posição, escala, rotação e opacidade, com suavização (suave, acelera, desacelera, linear).
+  - No texto, cada trecho entre keyframes vira eventos ASS com `\move` e `\t`. Trechos suavizados são subdivididos em 6 partes.
+  - Nas imagens, viram expressões ffmpeg por partes. Primeiro a imagem é rotacionada num tamanho fixo e só depois escalada, porque o `rotate` não aceita entrada com tamanho variável.
+- **Câmera por clipe:** keyframes de zoom (≥ 1), pan e giro, com compensação automática de zoom no giro (sem cantos pretos). Também tem tremida de câmera na mão e motion blur (`tmix`).
+- **Glow** em texto e legenda: cópia borrada (`\blur`) numa camada abaixo.
+- **Legendas automáticas:** Whisper base int8 com Silero VAD (sherpa-onnx), rodando no servidor com uma thread. Estilos: destaque, pop, uma palavra por vez e karaokê. Os blocos têm até N palavras e quebram nas pausas.
+  - Ferramentas MCP: `cut_auto_captions` e `cut_get_captions_job`.
+- **Batida:** `GET /api/cut/media/:id/beats` e `cut_detect_beats` retornam o BPM e as batidas. O editor marca as batidas na régua, usa o ímã nelas e tem um botão para cortar os clipes na batida.
+- **Estilos rápidos:** 6 presets que aplicam fonte, cores e glow a todos os textos e legendas, e o filtro de cor aos clipes.
+
+O Editor 3D antigo, o `/studio` e tudo que dependia do worker Windows foram removidos. `/editor` e `/studio` redirecionam para `/cortes`.
+
 ## Pipeline de render
 
 O render roda um job por vez em fila persistente e passa por três etapas:

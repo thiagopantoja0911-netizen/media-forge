@@ -1,5 +1,6 @@
 import { hashSecret, hashPassword, randomToken, readState, updateState, verifyPassword, verifySecret, createSession, verifySession } from "./state-store.mjs";
-import { getTestCompositionFiles } from "./test-composition.mjs";
+import { listRenders } from "./cut/cut-store.mjs";
+import { cutHealth } from "./cut/cut-http.mjs";
 
 const SESSION_COOKIE = "mf_session";
 const SESSION_TTL = 8 * 60 * 60;
@@ -9,22 +10,20 @@ body{margin:0;background:#090a11;color:#f7f5ff;font:15px system-ui,sans-serif}ma
 <h1>MediaForge</h1><p>Orquestrador de criação e renderização de áudio e vídeo.</p>
 <section id="setup" class="card hidden"><h2>Configuração inicial</h2><p>Defina a senha administrativa e use o código de configuração fornecido no ambiente.</p><form id="setupForm"><label>Código de configuração</label><input id="setupToken" type="password" required><label>Senha administrativa (mínimo 14 caracteres)</label><input id="setupPassword" type="password" minlength="14" required><button>Configurar</button></form><div id="setupOutput" class="mono hidden"></div></section>
 <section id="login" class="card hidden"><h2>Entrar</h2><form id="loginForm"><label>Senha administrativa</label><input id="loginPassword" type="password" required><button>Entrar</button></form><p><a href="/admin-reset">Esqueci a senha administrativa</a></p></section>
-<section id="dashboard" class="hidden"><div class="card"><h2>MediaForge · Produção</h2><p>Planeje briefings, ganchos e storyboards. A renderização será conectada após a validação da composição HyperFrames.</p><a href="/cortes" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#f5b83d;color:#1a1205;font-weight:800;text-decoration:none">Editor de Cortes (online)</a> <a href="/editor" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#98f1d9;color:#10231b;font-weight:800;text-decoration:none">Abrir Editor Visual 3D</a> <a href="/studio" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#8f7bea;color:#fff;font-weight:700;text-decoration:none">Forge Midjourney</a> <a href="/frame-lab" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#263c31;color:#c7fbaa;border:1px solid #55745f;font-weight:700;text-decoration:none;margin-left:6px">Abrir Frame Lab</a></div><div class="row"><div class="stat">Worker: <strong id="worker"></strong></div><div class="stat">Jobs ativos: <strong id="jobs"></strong></div><div class="stat">MCP: <strong id="mcp"></strong></div></div>
-<div class="card"><h2>Tokens</h2><button id="plugin">Gerar token MCP</button><button id="workerRotate">Gerar token Worker</button><div id="tokenOutput" class="mono hidden"></div></div>
-<div class="card"><h2>Teste controlado</h2><p>O teste só cria o job; a renderização será executada quando o worker for iniciado.</p><button id="test">Criar job de teste</button><span id="testOutput"></span></div>
+<section id="dashboard" class="hidden"><div class="card"><h2>MediaForge · Editor online</h2><p>Tudo roda no servidor: edição, legendas automáticas, keyframes, câmera, efeitos sonoros e render em MP4. Não precisa do computador ligado.</p><a href="/cortes" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#f5b83d;color:#1a1205;font-weight:800;text-decoration:none">Abrir o editor</a> <a href="/frame-lab" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#98f1d9;color:#10231b;font-weight:800;text-decoration:none">Frame Lab (análise de referências)</a>
+<div class="row"><p>Render: <b id="render">—</b></p><p>Renders na fila: <b id="jobs">—</b></p><p>MCP: <b id="mcp">—</b></p></div></div>
+<div class="card"><h2>Token do conector</h2><button id="plugin">Gerar token MCP</button><div id="tokenOutput" class="mono hidden"></div></div>
 <div class="card"><button id="refresh">Atualizar</button><button id="logout">Sair</button></div></section>
 <script>
 const $=(id)=>document.getElementById(id); const show=(id,on=true)=>$(id).classList.toggle("hidden",!on); const msg=(id,text)=>$(id).textContent=text;
 async function api(path,options={}){const r=await fetch(path,{headers:{"content-type":"application/json"},...options});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||"Erro HTTP "+r.status);return d}
 async function boot(){const s=await api("/api/setup/status");if(s.setupRequired){show("setup");return}const a=await api("/api/session");if(a.authenticated){show("dashboard");await refresh()}else show("login")}
-$("setupForm").onsubmit=async(e)=>{e.preventDefault();try{const d=await api("/api/setup",{method:"POST",body:JSON.stringify({setup_token:$("setupToken").value,password:$("setupPassword").value})});show("setupOutput");msg("setupOutput","Guarde estes tokens agora. MCP: "+d.plugin_token+" | Worker: "+d.worker_token);show("setup",false);show("dashboard")}catch(x){msg("setupOutput",x.message);show("setupOutput")}};
+$("setupForm").onsubmit=async(e)=>{e.preventDefault();try{const d=await api("/api/setup",{method:"POST",body:JSON.stringify({setup_token:$("setupToken").value,password:$("setupPassword").value})});show("setupOutput");msg("setupOutput","Guarde este token agora. MCP: "+d.plugin_token);show("setup",false);show("dashboard")}catch(x){msg("setupOutput",x.message);show("setupOutput")}};
 $("loginForm").onsubmit=async(e)=>{e.preventDefault();try{await api("/api/login",{method:"POST",body:JSON.stringify({password:$("loginPassword").value})});show("login",false);show("dashboard");await refresh()}catch(x){alert(x.message)}};
-async function refresh(){const d=await api("/api/pairing/status");msg("worker",d.worker_online?"online":"offline");msg("jobs",String(d.active_jobs));msg("mcp",d.plugin_configured?"configurado":"não configurado")}
+async function refresh(){const d=await api("/api/pairing/status");msg("render",d.render_online?"online":"indisponível");msg("jobs",String(d.active_jobs));msg("mcp",d.plugin_configured?"configurado":"não configurado")}
 $("refresh").onclick=refresh;
 $("logout").onclick=async()=>{await api("/api/logout",{method:"POST",body:"{}"});location.reload()};
 $("plugin").onclick=async()=>{const d=await api("/api/plugin/rotate",{method:"POST",body:"{}"});show("tokenOutput");msg("tokenOutput","Token MCP: "+d.plugin_token)};
-$("workerRotate").onclick=async()=>{const d=await api("/api/worker/rotate",{method:"POST",body:"{}"});show("tokenOutput");msg("tokenOutput","Token Worker: "+d.worker_token)};
-$("test").onclick=async()=>{const d=await api("/api/test-job",{method:"POST",body:"{}"});msg("testOutput"," Job criado: "+d.id)};
 boot().catch((e)=>msg("login",e.message));
 </script></main></html>`;
 
@@ -74,7 +73,7 @@ async function requireAdmin(request, response) {
   return false;
 }
 
-export async function handlePanel({ request, response, parseBody, createJob, listJobs, rendererStatus }) {
+export async function handlePanel({ request, response, parseBody }) {
   const url = new URL(request.url, "http://localhost");
   const path = url.pathname;
 
@@ -107,16 +106,14 @@ export async function handlePanel({ request, response, parseBody, createJob, lis
     const result = await updateState((state) => {
       if (state.settings.passwordHash) return null;
       const pluginToken = randomToken();
-      const workerToken = randomToken();
       state.settings.passwordHash = hashPassword(password);
       state.settings.pluginTokenHash = hashSecret(pluginToken);
-      state.settings.workerTokenHash = hashSecret(workerToken);
-      return { pluginToken, workerToken };
+      return { pluginToken };
     });
     if (!result) return send(response, 409, { error: "ALREADY_CONFIGURED" });
     const state = await readState();
     setSession(response, state);
-    return send(response, 200, { ok: true, plugin_token: result.pluginToken, worker_token: result.workerToken });
+    return send(response, 200, { ok: true, plugin_token: result.pluginToken });
   }
 
   if (request.method === "POST" && path === "/api/admin/reset-password") {
@@ -175,42 +172,18 @@ export async function handlePanel({ request, response, parseBody, createJob, lis
 
   if (request.method === "GET" && path === "/api/pairing/status") {
     const state = await readState();
-    const status = await rendererStatus();
-    const jobs = await listJobs(200);
+    const renders = await listRenders({ limit: 50 });
     return send(response, 200, {
-      worker_online: status.online,
-      worker_last_seen: status.last_seen,
+      render_online: cutHealth().online,
       plugin_configured: Boolean(state.settings.pluginTokenHash),
-      active_jobs: jobs.filter((job) => ["queued", "processing"].includes(job.status)).length
+      active_jobs: renders.filter((r) => ["queued", "processing"].includes(r.status)).length
     });
   }
-
-  if (request.method === "GET" && path === "/api/jobs") return send(response, 200, { jobs: await listJobs(100) });
 
   if (request.method === "POST" && path === "/api/plugin/rotate") {
     const token = randomToken();
     await updateState((state) => { state.settings.pluginTokenHash = hashSecret(token); });
     return send(response, 200, { plugin_token: token });
-  }
-
-  if (request.method === "POST" && path === "/api/worker/rotate") {
-    const token = randomToken();
-    await updateState((state) => { state.settings.workerTokenHash = hashSecret(token); });
-    return send(response, 200, { worker_token: token });
-  }
-
-  if (request.method === "POST" && path === "/api/test-job") {
-    const job = await createJob({
-      title: "Teste MediaForge",
-      prompt: "Teste controlado de composição HyperFrames.",
-      duration_seconds: 10,
-      aspect_ratio: "16:9",
-      resolution: "4k",
-      fps: 60,
-      quality: "high",
-      project_files: await getTestCompositionFiles()
-    });
-    return send(response, 202, { id: job.id, status: job.status });
   }
 
   send(response, 404, { error: "NOT_FOUND" });
