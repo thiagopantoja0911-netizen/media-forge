@@ -416,6 +416,10 @@ function renderLayers(t) {
       n?.remove();
       n = el("div", { class: "layer " + (o.type === "caption" ? "text" : o.type), "data-id": o.id, "data-type": o.type });
       if (o.type === "image") n.append(el("img", { alt: "" })); else n.append(el("span"));
+      const handle = el("div", { class: "handle", title: "Arraste para redimensionar" });
+      handle.addEventListener("pointerdown", e => resizeLayer(e, o.id));
+      n.append(handle);
+      n.addEventListener("wheel", e => { if (state.selected?.id === o.id) { e.preventDefault(); scaleLayer(o.id, Math.exp(-e.deltaY * 0.0015)); } }, { passive: false });
       n.addEventListener("pointerdown", e => dragLayer(e, o.id));
       box.append(n); layerEls.set(o.id, n);
     }
@@ -447,6 +451,7 @@ function renderLayers(t) {
     }
     const f = fontById(o.font), em = o.size * H, span = n.firstChild;
     styleText(n, span, o, em, f);
+    n.style.whiteSpace = "pre-wrap"; n.style.width = "max-content"; n.style.maxWidth = (0.8 * W) + "px";
     if (o.type === "caption") {
       const up = w => o.uppercase ? w.toLocaleUpperCase("pt-BR") : w;
       const key = chunk.start + ":" + wi + ":" + o.mode + o.highlight + o.color;
@@ -493,13 +498,52 @@ function dragLayer(e, id) {
   const mv = ev => {
     moved = true;
     let nx = r3(clamp(st0.x + (ev.clientX - x0) / box.width, -0.5, 1.5)), ny = r3(clamp(st0.y + (ev.clientY - y0) / box.height, -0.5, 1.5));
-    if (Math.abs(nx - 0.5) < 0.012) nx = 0.5;
+    const sx = Math.abs(nx - 0.5) < 0.012, sy = Math.abs(ny - 0.5) < 0.012;
+    if (sx) nx = 0.5; if (sy) ny = 0.5;
+    guide("v", sx); guide("h", sy);
     if (o.kf?.length) upsertKf(o, state.t, { x: nx, y: ny }); else { o.x = nx; o.y = ny; }
     renderLayers(state.t);
   };
   const up = () => {
     window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up);
+    guide("v", false); guide("h", false);
     if (moved) { state.undo.push(before); state.redo = []; changed(); }
+  };
+  window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up);
+}
+function guide(axis, on) {
+  const box = $("#layers"); let g = box.querySelector(".guide." + axis);
+  if (!g) { g = el("div", { class: "guide " + axis }); box.append(g); }
+  g.style.display = on ? "block" : "none";
+}
+// text size / image width, changed with the corner handle or the mouse wheel / trackpad
+function applyScale(o, ratio) {
+  if (o.type === "image") o.width = r3(clamp(o.width * ratio, 0.03, 1.5));
+  else o.size = r3(clamp(o.size * ratio, 0.015, 0.3));
+}
+function scaleLayer(id, ratio) {
+  const o = P().overlays.find(x => x.id === id); if (!o) return;
+  clearTimeout(scaleLayer.t);
+  if (!scaleLayer.before) scaleLayer.before = snapshot();
+  applyScale(o, ratio); renderLayers(state.t); renderInspector();
+  scaleLayer.t = setTimeout(() => { state.undo.push(scaleLayer.before); state.redo = []; scaleLayer.before = null; changed(); }, 300);
+}
+function resizeLayer(e, id) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  const o = P().overlays.find(x => x.id === id); if (!o) return;
+  pause();
+  const n = layerEls.get(id), r = n.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  const d0 = Math.hypot(e.clientX - cx, e.clientY - cy) || 1, before = snapshot();
+  const base = o.type === "image" ? o.width : o.size;
+  const mv = ev => {
+    const ratio = Math.hypot(ev.clientX - cx, ev.clientY - cy) / d0;
+    if (o.type === "image") o.width = r3(clamp(base * ratio, 0.03, 1.5)); else o.size = r3(clamp(base * ratio, 0.015, 0.3));
+    renderLayers(state.t); renderInspector();
+  };
+  const up = () => {
+    window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up);
+    state.undo.push(before); state.redo = []; changed();
   };
   window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up);
 }
@@ -873,6 +917,7 @@ const STYLE_PRESETS = {
   spotify: { label: "Spotify verde", font: "archivo", color: "#ffffff", highlight: "#1ed760", stroke: "#000000", strokeWidth: 0.06, glowSize: 0.4, glowColor: "#1ed760", filter: "cinema" },
   clean: { label: "Clean branco", font: "poppins", color: "#ffffff", highlight: "#ffffff", stroke: "#000000", strokeWidth: 0, glowSize: 0, filter: "none" },
   mot: { label: "Motivacional P&B", font: "bebas", color: "#ffffff", highlight: "#ff3b30", stroke: "#000000", strokeWidth: 0.05, glowSize: 0.3, glowColor: "#ffffff", filter: "bw" },
+  elegante: { label: "Elegante serifada", font: "dmserif", color: "#ffffff", highlight: "#f3d9a4", stroke: "#000000", strokeWidth: 0, glowSize: 0, filter: "none" },
   quente: { label: "Receita quente", font: "anton", color: "#ffffff", highlight: "#ffb020", stroke: "#3a1a00", strokeWidth: 0.08, glowSize: 0.25, glowColor: "#ffb020", filter: "warm" }
 };
 function applyStylePreset(id) {

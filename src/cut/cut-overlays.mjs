@@ -63,8 +63,10 @@ export function buildAss(project, overlays) {
     "Style: Box,Anton,80,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,12,0,5,0,0,0,1",
     "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
   ];
+  // 10% margins: text wraps inside 80% of the frame width (the editor preview does the same)
+  const side = Math.round(W * 0.1);
   const push = (layer, a, b, style, tags, body) => {
-    if (b - a >= 0.01) lines.push("Dialogue: " + layer + "," + assTime(a) + "," + assTime(b) + "," + style + ",,0,0,0,,{" + tags + "}" + body);
+    if (b - a >= 0.01) lines.push("Dialogue: " + layer + "," + assTime(a) + "," + assTime(b) + "," + style + ",," + side + "," + side + ",0,,{" + tags + "}" + body);
   };
   overlays.forEach((o, z) => {
     if (o.type === "text") textEvents(o, z, W, H, push);
