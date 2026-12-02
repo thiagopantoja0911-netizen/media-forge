@@ -30,6 +30,19 @@ O motion pesado (HyperFrames, Remotion, 3D) continua precisando de Chrome e, por
   - salvamento automático com controle de revisão (o servidor recusa sobrescrever uma revisão mais nova);
   - atalhos: Espaço, S, Del, ←/→, Shift+setas, Ctrl+Z, Ctrl+D e Ctrl+S.
 
+## Recursos estilo CapCut (fase 1)
+
+- **Camadas de texto:**
+  - 6 fontes livres (OFL) embarcadas em `cut-studio/fonts`: Anton, Bebas Neue, Poppins Bold, Poppins Black, Archivo Black e Pacifico;
+  - cor, contorno, sombra, caixa de fundo, MAIÚSCULAS e alinhamento;
+  - posição livre: dá para arrastar o texto na prévia;
+  - animações de entrada e saída: fade, subir, descer, laterais, pop e máquina de escrever.
+  - O render usa libass, porque o ffmpeg-static não tem drawtext. O `size` é a fração da altura em unidades de em, convertida para `\fs` pelo fator `k` de cada fonte, para que prévia e render tenham o mesmo tamanho.
+- **Camadas de imagem** (PNG/JPG/WEBP): largura, opacidade, posição e animações fade, slide e pop.
+- **Cor por clipe:** 7 filtros prontos (vivo, quente, frio, P&B, vintage, cinema, desbotado), mais brilho, contraste e saturação.
+- **Transições de entrada** por clipe: passagem pelo preto, passagem pelo branco e flash, com duração de 0,05 a 1 s.
+- **Biblioteca de SFX:** 16 efeitos sintetizados pelo próprio ffmpeg na primeira inicialização, sem licença de terceiros: whoosh, swipe, pop, clique, tick, ding, brilho, notificação, boom, impacto, riser, câmera, digitação e moeda. Aparecem na aba SFX e em `cut_list_media` com `library: true`.
+
 ## Pipeline de render
 
 O render roda um job por vez em fila persistente e passa por três etapas:

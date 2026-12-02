@@ -34,7 +34,7 @@
       </label>
       <div id="uploads" class="uploads"></div>
       <div class="filter">
-        <button data-kind="" class="on">Tudo</button><button data-kind="video">Vídeo</button><button data-kind="audio">Áudio</button><button data-kind="image">Imagem</button>
+        <button data-kind="" class="on">Tudo</button><button data-kind="video">Vídeo</button><button data-kind="audio">Áudio</button><button data-kind="image">Imagem</button><button data-kind="sfx">SFX</button>
       </div>
       <div id="mediaList" class="media-list"><p class="muted">Nenhuma mídia ainda.</p></div>
     </aside>
@@ -45,6 +45,8 @@
           <video id="vidA" playsinline preload="auto"></video>
           <video id="vidB" playsinline preload="auto"></video>
           <img id="still" alt="">
+          <div id="dip" class="dip"></div>
+          <div id="layers" class="layers"></div>
           <div id="empty" class="empty">Envie clipes e clique em <b>+ Timeline</b></div>
         </div>
       </div>
@@ -56,6 +58,7 @@
         <button id="toEnd" class="icon" title="Fim (End)">⏭</button>
         <span class="tc"><b id="tcNow">00:00.00</b> / <span id="tcTotal">00:00.00</span></span>
         <span class="spacer"></span>
+        <button id="addTextButton" class="ghost" title="Adicionar texto no playhead (T)">T+ Texto</button>
         <button id="splitButton" class="ghost" title="Dividir no playhead (S)">✂ Dividir</button>
         <button id="undoButton" class="ghost" title="Desfazer (Ctrl+Z)">↶</button>
         <button id="redoButton" class="ghost" title="Refazer (Ctrl+Shift+Z)">↷</button>
@@ -78,6 +81,7 @@
     <div class="tl-body">
       <div class="tl-labels">
         <div class="lab ruler-lab"></div>
+        <div class="lab">🅣 Camadas</div>
         <div class="lab">🎬 Vídeo</div>
         <div class="lab">🎵 Música</div>
         <div class="lab">🔊 SFX</div>
@@ -86,6 +90,7 @@
       <div class="tl-scroll" id="tlScroll">
         <div class="tl-content" id="tlContent">
           <div class="ruler" id="ruler"></div>
+          <div class="lane" id="laneOverlay" data-lane="overlay"></div>
           <div class="lane" id="laneVideo" data-lane="video"></div>
           <div class="lane" id="laneMusic" data-lane="music"></div>
           <div class="lane" id="laneSfx" data-lane="sfx"></div>
