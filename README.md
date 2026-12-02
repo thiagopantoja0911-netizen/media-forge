@@ -10,6 +10,10 @@ O plano oficial do projeto está em [MediaForge V2 — Plano Mestre](docs/MEDIAF
 
 O padrão visual obrigatório está em [Padrão de produção cinematográfica](docs/MEDIAFORGE_CINEMATIC_PRODUCTION_STANDARD.md); os 40 controles executáveis estão em [Implementação da política V2](docs/CINEMATIC_POLICY_V2_IMPLEMENTATION.md).
 
+## Editor de Cortes — 100% online
+
+`/cortes` é um editor de vídeo por cortes que renderiza **no próprio servidor** (ffmpeg), sem o worker Windows: upload de clipes, timeline com entrada/saída, dividir, reordenar, velocidade, faixas de música/SFX/voz com fade e volume, prévia no navegador e MP4 1080p. Também tem 12 ferramentas MCP `cut_*` para montar e renderizar pelo chat. Detalhes em [docs/CORTES_ONLINE.md](docs/CORTES_ONLINE.md).
+
 ## Visão
 
 ChatGPT transforma o prompt em um job estruturado. O MediaForge recebe o prompt e os arquivos HyperFrames, valida o projeto, coloca na fila e entrega a execução ao worker local.

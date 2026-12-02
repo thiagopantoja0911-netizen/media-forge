@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MediaForge · Cortes</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/cortes/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand"><span class="logo">▶</span><div><b>MEDIAFORGE</b><small>CORTES · ONLINE</small></div></div>
+    <div class="proj">
+      <select id="projectSelect" title="Projetos"></select>
+      <button id="newProject" class="ghost" title="Novo projeto">+ Novo</button>
+      <input id="titleInput" maxlength="120" placeholder="Nome do projeto" aria-label="Nome do projeto">
+      <span id="saveState" class="save">—</span>
+    </div>
+    <div class="actions">
+      <span id="serverState" class="pill">servidor…</span>
+      <a class="ghost link" href="/dashboard">Painel</a>
+      <button id="rendersButton" class="ghost">Renders</button>
+      <button id="renderButton" class="primary">Renderizar MP4</button>
+    </div>
+  </header>
+
+  <main class="work">
+    <aside class="bin">
+      <div class="head"><span>MÍDIA</span><small id="mediaCount">0</small></div>
+      <label class="drop" id="dropZone">
+        <input id="fileInput" type="file" multiple accept="video/*,audio/*,image/png,image/jpeg,image/webp,.mov,.mkv,.m4a,.wav,.ogg,.flac">
+        <b>+ Enviar arquivos</b><small>ou arraste aqui · vídeo, música, SFX, imagem</small>
+      </label>
+      <div id="uploads" class="uploads"></div>
+      <div class="filter">
+        <button data-kind="" class="on">Tudo</button><button data-kind="video">Vídeo</button><button data-kind="audio">Áudio</button><button data-kind="image">Imagem</button>
+      </div>
+      <div id="mediaList" class="media-list"><p class="muted">Nenhuma mídia ainda.</p></div>
+    </aside>
+
+    <section class="stage">
+      <div class="viewer" id="viewer">
+        <div class="frame" id="frame">
+          <video id="vidA" playsinline preload="auto"></video>
+          <video id="vidB" playsinline preload="auto"></video>
+          <img id="still" alt="">
+          <div id="empty" class="empty">Envie clipes e clique em <b>+ Timeline</b></div>
+        </div>
+      </div>
+      <div class="transport">
+        <button id="toStart" class="icon" title="Início (Home)">⏮</button>
+        <button id="stepBack" class="icon" title="-1 quadro (←)">◀︎</button>
+        <button id="playButton" class="play" title="Play/Pause (Espaço)">▶</button>
+        <button id="stepFwd" class="icon" title="+1 quadro (→)">▶︎</button>
+        <button id="toEnd" class="icon" title="Fim (End)">⏭</button>
+        <span class="tc"><b id="tcNow">00:00.00</b> / <span id="tcTotal">00:00.00</span></span>
+        <span class="spacer"></span>
+        <button id="splitButton" class="ghost" title="Dividir no playhead (S)">✂ Dividir</button>
+        <button id="undoButton" class="ghost" title="Desfazer (Ctrl+Z)">↶</button>
+        <button id="redoButton" class="ghost" title="Refazer (Ctrl+Shift+Z)">↷</button>
+      </div>
+    </section>
+
+    <aside class="inspector" id="inspector"></aside>
+  </main>
+
+  <section class="timeline">
+    <div class="tl-bar">
+      <span>TIMELINE</span>
+      <span class="spacer"></span>
+      <label class="snap"><input type="checkbox" id="snapToggle" checked> imã</label>
+      <button id="zoomOut" class="icon" title="Zoom − (-)">−</button>
+      <input id="zoomRange" type="range" min="10" max="600" value="90" aria-label="Zoom">
+      <button id="zoomIn" class="icon" title="Zoom + (+)">+</button>
+      <button id="zoomFit" class="ghost" title="Encaixar">Encaixar</button>
+    </div>
+    <div class="tl-body">
+      <div class="tl-labels">
+        <div class="lab ruler-lab"></div>
+        <div class="lab">🎬 Vídeo</div>
+        <div class="lab">🎵 Música</div>
+        <div class="lab">🔊 SFX</div>
+        <div class="lab">🎙 Voz</div>
+      </div>
+      <div class="tl-scroll" id="tlScroll">
+        <div class="tl-content" id="tlContent">
+          <div class="ruler" id="ruler"></div>
+          <div class="lane" id="laneVideo" data-lane="video"></div>
+          <div class="lane" id="laneMusic" data-lane="music"></div>
+          <div class="lane" id="laneSfx" data-lane="sfx"></div>
+          <div class="lane" id="laneVoice" data-lane="voice"></div>
+          <div class="playhead" id="playhead"><i></i></div>
+          <div class="drop-marker" id="dropMarker"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="modal" id="rendersModal" hidden>
+  <div class="sheet">
+    <div class="sheet-head"><b>Renders deste projeto</b><button id="closeRenders" class="icon">✕</button></div>
+    <div id="rendersList" class="renders"></div>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="/cortes/app.js"></script>
+</body>
+</html>

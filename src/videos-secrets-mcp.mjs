@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { FRAME_LAB_MCP_TOOLS, FRAME_LAB_MCP_NAMES, FRAME_LAB_MCP_READ_TOOLS } from "../frame-lab/mcp-schemas.mjs";
+import { CUT_MCP_TOOLS, CUT_MCP_NAMES, CUT_MCP_READ_TOOLS, executeCutMcp } from "./cut/cut-mcp.mjs";
 import { buildCinematic3dProject } from "./cinematic-3d.mjs";
 import { buildMotionComposition } from "./motion/composer.mjs";
 import { fillMissingCinematicFootage } from "./motion/stock-footage-source.mjs";
@@ -477,7 +478,8 @@ export const VIDEOS_SECRETS_TOOLS = [
       required: ["id"]
     }
   },
-  ...FRAME_LAB_MCP_TOOLS
+  ...FRAME_LAB_MCP_TOOLS,
+  ...CUT_MCP_TOOLS
 ];
 
 function requestToken(request) {
@@ -656,6 +658,21 @@ export async function handleVideosSecretsMcp({
     const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
     if (!toolByName(name)) {
       return writeError(response, id, -32602, "Unknown tool", 400, version);
+    }
+
+    if (CUT_MCP_NAMES.has(name)) {
+      const scope = CUT_MCP_READ_TOOLS.has(name) ? "videos:read" : "videos:write";
+      if (!auth.scopes.includes(scope))
+        return writeError(response, id, -32003, "Insufficient scope: " + scope, 403, version);
+      try {
+        return writeResult(response, id, textResult(await executeCutMcp(name, args), false, version), version);
+      } catch (error) {
+        if (!error.status || error.status >= 500) console.error("[cut-mcp]", error?.stack || error);
+        return writeResult(response, id, textResult({ ok: false, error: error.code || "CUT_ERROR",
+          message: error.status && error.status < 500 ? error.message : "Erro interno no editor de cortes.",
+          ...(error.expectedOffset !== undefined ? { expectedOffset: error.expectedOffset } : {}),
+          ...(error.revision !== undefined ? { revision: error.revision } : {}) }, true, version), version);
+      }
     }
 
     if (FRAME_LAB_MCP_NAMES.has(name)) {

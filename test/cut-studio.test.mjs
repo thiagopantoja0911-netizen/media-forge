@@ -1,0 +1,136 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const root = await mkdtemp(join(tmpdir(), "mf-cut-"));
+process.env.CUT_DATA_DIR = join(root, "cut");
+process.env.MEDIAFORGE_PUBLIC_URL = "http://127.0.0.1:8787";
+
+const S = await import("../src/cut/cut-store.mjs");
+const R = await import("../src/cut/cut-render.mjs");
+const T = await import("../src/cut/cut-media-tools.mjs");
+const M = await import("../src/cut/cut-mcp.mjs");
+const H = await import("../src/cut/cut-http.mjs");
+
+const hasFfmpeg = T.ffmpegAvailable();
+const ffmpeg = () => T.mediaBinaries().ffmpegPath;
+
+function synth(path, args) {
+  const r = spawnSync(ffmpeg(), ["-v", "error", "-y", ...args, path]);
+  assert.equal(r.status, 0, String(r.stderr));
+}
+async function upload(path, name) {
+  const bytes = await readFile(path);
+  const s = await S.startUpload({ filename: name, totalBytes: bytes.length });
+  for (let o = 0; o < bytes.length; o += 100_000) await S.appendUploadChunk(s.uploadId, o, bytes.subarray(o, o + 100_000));
+  return S.finishUpload(s.uploadId);
+}
+async function waitRender(id) {
+  for (let i = 0; i < 240; i++) {
+    const r = await S.getRender(id);
+    if (!["queued", "processing"].includes(r.status)) return r;
+    await new Promise(res => setTimeout(res, 250));
+  }
+  throw new Error("render timeout");
+}
+const fakeMedia = { video: { id: "a".repeat(32), kind: "video", duration: 5, hasVideo: true, hasAudio: true },
+  audio: { id: "b".repeat(32), kind: "audio", duration: 3, hasVideo: false, hasAudio: true } };
+const lookup = async id => Object.values(fakeMedia).find(m => m.id === id) ?? (() => { throw S.httpError(404, "x", "MEDIA_NOT_FOUND"); })();
+
+test.after(async () => { await rm(root, { recursive: true, force: true }); });
+
+test("normalize: clamps out to media duration and validates lanes", async () => {
+  const base = S.makeCutProject({ title: "t" });
+  const p = await S.normalizeCutProject({ ...base, clips: [{ mediaId: fakeMedia.video.id, in: 1, out: 99 }], tracks: [{ mediaId: fakeMedia.audio.id, start: 2, role: "music" }] }, lookup);
+  assert.equal(p.clips[0].out, 5);
+  assert.equal(p.tracks[0].out, 3);
+  assert.equal(p.tracks[0].volume, 0.5);
+  await assert.rejects(S.normalizeCutProject({ ...base, clips: [{ mediaId: fakeMedia.audio.id }] }, lookup), /trilha de vídeo/);
+  await assert.rejects(S.normalizeCutProject({ ...base, clips: [{ mediaId: fakeMedia.video.id, in: 2, out: 2.01 }] }, lookup), e => e.code === "CLIP_TOO_SHORT");
+  await assert.rejects(S.normalizeCutProject({ ...base, aspectRatio: "2:1", clips: [] }, lookup), e => e.code === "INVALID_FORMAT");
+});
+
+test("segment args: exact frame count, cover crop and speed", () => {
+  const project = { ...S.makeCutProject({}), clipAudio: { volume: 1, muted: false } };
+  const { args, frames } = R.segmentArgs({ clip: { in: 1, out: 2.5, speed: 1.5 }, media: { ...fakeMedia.video, ext: "mp4" }, project, output: "/tmp/x.mkv" });
+  assert.equal(frames, 30);
+  const graph = args[args.indexOf("-filter_complex") + 1];
+  assert.match(graph, /crop=1080:1920/);
+  assert.match(graph, /trim=end_frame=30/);
+  assert.match(graph, /atempo=1\.5/);
+  assert.equal(args[args.indexOf("-frames:v") + 1], "30");
+});
+
+test("final args: delays and mixes tracks without normalization", () => {
+  const project = S.makeCutProject({});
+  const args = R.finalArgs({ joined: "/tmp/j.mkv", project, duration: 4, output: "/tmp/o.mp4",
+    tracks: [{ media: { ...fakeMedia.audio, ext: "wav" }, start: 1.25, in: 0, out: 1, volume: 0.8, fadeIn: 0, fadeOut: 0.2 }] });
+  const graph = args[args.indexOf("-filter_complex") + 1];
+  assert.match(graph, /adelay=delays=1250:all=1/);
+  assert.match(graph, /amix=inputs=2:duration=first:dropout_transition=0:normalize=0/);
+  assert.match(graph, /atrim=end_sample=192000/);
+  assert.ok(args.includes("copy"));
+});
+
+test("MCP catalog exposes cut tools with object schemas", () => {
+  assert.equal(M.CUT_MCP_TOOLS.length, 12);
+  for (const t of M.CUT_MCP_TOOLS) assert.equal(t.inputSchema.type, "object");
+  assert.ok(M.CUT_MCP_READ_TOOLS.has("cut_get_render"));
+  assert.ok(!M.CUT_MCP_READ_TOOLS.has("cut_render"));
+});
+
+test("signed download links reject tampering and expiry", () => {
+  const id = "c".repeat(32);
+  const { url } = R.signedRenderUrl(id);
+  const u = new URL(url);
+  assert.ok(R.verifyRenderSignature(id, u.searchParams.get("expires"), u.searchParams.get("signature")));
+  assert.ok(!R.verifyRenderSignature(id, u.searchParams.get("expires"), "0".repeat(64)));
+  assert.ok(!R.verifyRenderSignature(id, String(Date.now() - 1000), u.searchParams.get("signature")));
+});
+
+test("HTTP: editor API requires admin session", async () => {
+  let status = 0;
+  const response = { headersSent: false, writeHead(s) { status = s; this.headersSent = true; }, end() {} };
+  const handled = await H.handleCutStudioHttp({ request: { method: "GET", headers: {} }, response,
+    url: new URL("http://x/api/cut/media"), isAdminSession: async () => false });
+  assert.equal(handled, true);
+  assert.equal(status, 401);
+});
+
+test("uploads reject out-of-order chunks and unsupported formats", async () => {
+  await assert.rejects(S.startUpload({ filename: "x.exe", totalBytes: 100 }), e => e.code === "UNSUPPORTED_FORMAT");
+  const s = await S.startUpload({ filename: "a.mp3", totalBytes: 100 });
+  await assert.rejects(S.appendUploadChunk(s.uploadId, 50, Buffer.alloc(10)), e => e.code === "OFFSET_MISMATCH" && e.expectedOffset === 0);
+  await S.discardUpload(s.uploadId);
+});
+
+test("end to end: upload, edit via MCP, render on server", { skip: !hasFfmpeg && "ffmpeg indisponível" , timeout: 120_000 }, async () => {
+  const v1 = join(root, "v1.mp4"), v2 = join(root, "v2.mov"), sfx = join(root, "hit.wav"), img = join(root, "card.png");
+  synth(v1, ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=3", "-f", "lavfi", "-i", "sine=f=440:d=3", "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+  synth(v2, ["-f", "lavfi", "-i", "testsrc=s=360x640:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p"]); // no audio
+  synth(sfx, ["-f", "lavfi", "-i", "sine=f=1200:d=0.3"]);
+  synth(img, ["-f", "lavfi", "-i", "color=c=orange:s=200x200", "-frames:v", "1"]);
+  const a = await upload(v1, "v1.mp4"), b = await upload(v2, "v2.mov"), c = await upload(sfx, "hit.wav"), d = await upload(img, "card.png");
+  assert.equal(a.kind, "video"); assert.equal(a.hasAudio, true);
+  assert.equal(b.hasAudio, false); assert.equal(c.kind, "audio"); assert.equal(d.kind, "image");
+  assert.ok(a.thumbnail);
+
+  const created = await M.executeCutMcp("cut_create_project", { title: "e2e", aspect_ratio: "9:16", fps: 30,
+    clips: [{ media_id: a.id, in: 0.2, out: 1.0 }, { media_id: b.id, in: 0, out: 1.0, speed: 2 }, { media_id: d.id, out: 0.5 }, { media_id: a.id, in: 2, out: 2.6 }],
+    tracks: [{ media_id: c.id, role: "sfx", start: 0.8 }, { media_id: a.id, role: "music", start: 0, volume: 0.3, fade_out: 0.5 }] });
+  const pid = created.project.projectId;
+  assert.equal(created.project.durationSeconds, 2.4);
+  const rendered = await M.executeCutMcp("cut_render", { project_id: pid, confirm_render: true });
+  const done = await waitRender(rendered.renderId);
+  assert.equal(done.status, "completed", done.error);
+  // 24 + 15 + 15 + 18 frames at 30 fps
+  assert.equal(done.output.duration, 2.4);
+  const info = await T.probeMedia(S.renderFilePath(done.id));
+  assert.equal(info.width, 1080); assert.equal(info.height, 1920); assert.ok(info.hasAudio);
+  const status = await M.executeCutMcp("cut_get_render", { render_id: done.id });
+  assert.match(status.render.download.url, /\/v1\/cut-download\//);
+  await assert.rejects(S.deleteMedia(a.id), e => e.code === "MEDIA_IN_USE");
+});

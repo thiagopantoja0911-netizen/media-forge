@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { handleCutStudioHttp, handleCutSignedDownload, cutHealth, bootCutStudio } from "./cut/cut-http.mjs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -267,6 +268,8 @@ const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://" + (request.headers.host ?? "localhost"));
     const parts = url.pathname.split("/").filter(Boolean);
     if(await handleRemoteWorker({request,response,url,jobsDir,projectsRoot,workerStatusFile})) return;
+    if(await handleCutSignedDownload({request,response,url}))return;
+    if(await handleCutStudioHttp({request,response,url,isAdminSession}))return;
     if(await handleSignedVideoDownload({request,response,url,getJob:async id=>{try{return await loadJob(id)}catch(e){if(e.code==="ENOENT"||e.code==="INVALID_JOB_ID")return null;throw e;}}}))return;
 
     const editorLookup=async id=>{try{return await loadJob(id)}catch(e){if(e.code==="ENOENT"||e.code==="INVALID_JOB_ID")return null;throw e;}};
@@ -363,7 +366,8 @@ const server = createServer(async (request, response) => {
         renderer: worker.online
           ? worker.renderer
           : (process.env.MEDIAFORGE_RENDERER ?? "dry-run"),
-        worker
+        worker,
+        cutRenderer: cutHealth()
       });
     }
 
@@ -398,6 +402,7 @@ const server = createServer(async (request, response) => {
   }
 });
 
+bootCutStudio();
 if (process.env.UNIFIC_EMBEDDED!=='1') server.listen(port, host, () => {
   console.log("MediaForge listening on http://" + host + ":" + port);
 });

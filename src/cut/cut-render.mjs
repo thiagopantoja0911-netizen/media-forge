@@ -1,0 +1,248 @@
+// Server-side renderer for MediaForge Cortes. Three ffmpeg stages, low memory:
+//   1. each clip -> normalized segment (H.264 + PCM), exact frame count
+//   2. concat demuxer, stream copy
+//   3. audio mix (clip audio + music/SFX/voice), video stream copy, MP4 faststart
+// Renders run one at a time inside the web process; no Windows worker needed.
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdir, rm, writeFile, rename, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { runFfmpeg, probeMedia, ffmpegAvailable } from "./cut-media-tools.mjs";
+import {
+  getMedia, getProject, mediaFilePath, newId, saveRender, getRender, listRenders,
+  renderFilePath, rendersDir, httpError, projectDuration, ID
+} from "./cut-store.mjs";
+
+const SAMPLE_RATE = 48000;
+const threads = () => String(Math.max(1, Math.min(8, Number(process.env.CUT_FFMPEG_THREADS || 2))));
+const preset = () => (["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"].includes(process.env.CUT_X264_PRESET) ? process.env.CUT_X264_PRESET : "veryfast");
+const fmt = n => (Math.round(n * 1e6) / 1e6).toString();
+
+export function clipFrames(clip, fps) {
+  return Math.max(1, Math.round(((clip.out - clip.in) / (clip.speed || 1)) * fps));
+}
+
+function atempoChain(speed) {
+  const parts = [];
+  let s = speed;
+  while (s > 2) { parts.push("atempo=2"); s /= 2; }
+  while (s < 0.5) { parts.push("atempo=0.5"); s /= 0.5; }
+  if (Math.abs(s - 1) > 1e-6) parts.push("atempo=" + fmt(s));
+  return parts;
+}
+
+// Pure: ffmpeg args for one clip segment. Exported for tests.
+export function segmentArgs({ clip, media, project, output }) {
+  const fps = project.fps, W = project.width, H = project.height;
+  const speed = clip.speed || 1;
+  const frames = clipFrames(clip, fps);
+  const seconds = frames / fps;
+  const samples = Math.round(seconds * SAMPLE_RATE);
+  const srcSeconds = seconds * speed;
+  const args = ["-y", "-v", "error"];
+  if (media.kind === "image") {
+    args.push("-loop", "1", "-framerate", String(fps), "-t", fmt(seconds + 1 / fps), "-i", mediaFilePath(media));
+  } else {
+    args.push("-ss", fmt(clip.in), "-t", fmt(srcSeconds + 2 / fps), "-i", mediaFilePath(media));
+  }
+  const useClipAudio = media.kind === "video" && media.hasAudio && !project.clipAudio.muted
+    && (clip.volume ?? 1) * project.clipAudio.volume > 0;
+  if (!useClipAudio) args.push("-f", "lavfi", "-t", fmt(seconds + 0.1), "-i", "anullsrc=r=" + SAMPLE_RATE + ":cl=stereo");
+  const fit = project.fit === "contain"
+    ? "scale=" + W + ":" + H + ":force_original_aspect_ratio=decrease:flags=bicubic,pad=" + W + ":" + H + ":(ow-iw)/2:(oh-ih)/2:color=black"
+    : "scale=" + W + ":" + H + ":force_original_aspect_ratio=increase:flags=bicubic,crop=" + W + ":" + H;
+  const v = ["[0:v]setpts=(PTS-STARTPTS)/" + fmt(speed), fit, "fps=" + fps, "setsar=1", "format=yuv420p",
+    "trim=end_frame=" + frames, "setpts=PTS-STARTPTS[v]"].join(",");
+  const aSrc = useClipAudio ? "[0:a]" : "[1:a]";
+  const a = [aSrc + "asetpts=PTS-STARTPTS",
+    ...(useClipAudio ? atempoChain(speed) : []),
+    "aresample=" + SAMPLE_RATE, "aformat=sample_fmts=fltp:channel_layouts=stereo",
+    ...(useClipAudio ? ["volume=" + fmt((clip.volume ?? 1) * project.clipAudio.volume)] : []),
+    "apad", "atrim=end_sample=" + samples, "asetpts=PTS-STARTPTS[a]"].join(",");
+  args.push("-filter_complex", v + ";" + a, "-map", "[v]", "-map", "[a]",
+    "-c:v", "libx264", "-preset", preset(), "-crf", "19", "-pix_fmt", "yuv420p", "-profile:v", "high",
+    "-g", String(fps * 2), "-r", String(fps), "-frames:v", String(frames), "-threads", threads(),
+    "-c:a", "pcm_s16le", "-ar", String(SAMPLE_RATE), "-ac", "2", output);
+  return { args, frames, seconds };
+}
+
+// Pure: ffmpeg args for the final mix. tracks carry their media records.
+export function finalArgs({ joined, tracks, project, duration, output }) {
+  const args = ["-y", "-v", "error", "-i", joined];
+  const chains = [];
+  const labels = ["[0:a]"];
+  tracks.forEach((t, i) => {
+    const len = t.out - t.in;
+    args.push("-ss", fmt(t.in), "-t", fmt(len + 0.05), "-i", mediaFilePath(t.media));
+    const f = ["[" + (i + 1) + ":a]asetpts=PTS-STARTPTS", "aresample=" + SAMPLE_RATE,
+      "aformat=sample_fmts=fltp:channel_layouts=stereo", "atrim=duration=" + fmt(len)];
+    if (t.fadeIn > 0) f.push("afade=t=in:st=0:d=" + fmt(Math.min(t.fadeIn, len)));
+    if (t.fadeOut > 0) f.push("afade=t=out:st=" + fmt(Math.max(0, len - t.fadeOut)) + ":d=" + fmt(Math.min(t.fadeOut, len)));
+    f.push("volume=" + fmt(t.volume));
+    const ms = Math.round(t.start * 1000);
+    if (ms > 0) f.push("adelay=delays=" + ms + ":all=1");
+    chains.push(f.join(",") + "[t" + i + "]");
+    labels.push("[t" + i + "]");
+  });
+  const samples = Math.round(duration * SAMPLE_RATE);
+  const mix = tracks.length
+    ? labels.join("") + "amix=inputs=" + labels.length + ":duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=disabled,"
+    : "[0:a]";
+  chains.push(mix + "apad,atrim=end_sample=" + samples + ",asetpts=PTS-STARTPTS[aout]");
+  args.push("-filter_complex", chains.join(";"), "-map", "0:v", "-map", "[aout]",
+    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", String(SAMPLE_RATE), "-ac", "2",
+    "-movflags", "+faststart", "-threads", threads(), output);
+  return args;
+}
+
+/* ---------------- queue ---------------- */
+
+const active = new Map(); // renderId -> AbortController
+let chain = Promise.resolve();
+
+export async function requestRender(projectId, { requestedBy = "editor" } = {}) {
+  if (!ffmpegAvailable()) throw httpError(503, "ffmpeg não está disponível no servidor.", "FFMPEG_MISSING");
+  const project = await getProject(projectId);
+  if (!project.clips.length) throw httpError(422, "Timeline vazia: adicione pelo menos um clipe de vídeo.", "EMPTY_TIMELINE");
+  const record = {
+    id: newId(), projectId: project.id, projectRevision: project.revision, title: project.title,
+    status: "queued", progress: 0, stage: "Na fila", requestedBy,
+    expectedDuration: projectDuration(project), snapshot: project,
+    createdAt: new Date().toISOString()
+  };
+  await saveRender(record);
+  enqueue(record.id);
+  return publicRender(record);
+}
+
+function enqueue(id) {
+  chain = chain.then(() => processRender(id)).catch(error => console.error("[cut-render]", error?.stack || error));
+}
+
+export async function cancelRender(id) {
+  const r = await getRender(id);
+  if (r.status === "queued") {
+    r.status = "canceled"; r.stage = "Cancelado"; r.finishedAt = new Date().toISOString();
+    await saveRender(r);
+  } else if (r.status === "processing") {
+    active.get(id)?.abort();
+  }
+  return publicRender(await getRender(id));
+}
+
+export async function recoverRenders() {
+  for (const r of await listRenders({ limit: 500 })) {
+    if (r.status === "processing") {
+      r.status = "failed"; r.stage = "Interrompido";
+      r.error = "O servidor reiniciou durante o render. Clique em renderizar de novo.";
+      r.finishedAt = new Date().toISOString();
+      await saveRender(r);
+    } else if (r.status === "queued") enqueue(r.id);
+  }
+}
+
+async function sha256File(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+async function processRender(id) {
+  let record = await getRender(id);
+  if (record.status !== "queued") return;
+  const controller = new AbortController();
+  active.set(id, controller);
+  const work = join(rendersDir(), "work-" + id);
+  const update = async patch => { record = { ...record, ...patch }; await saveRender(record); };
+  let lastSave = 0;
+  const progress = async (value, stage, force) => {
+    const now = Date.now();
+    record.progress = Math.max(record.progress || 0, Math.min(99, Math.round(value)));
+    if (stage) record.stage = stage;
+    if (force || now - lastSave > 1200) { lastSave = now; await saveRender(record); }
+  };
+  try {
+    const project = record.snapshot;
+    await update({ status: "processing", startedAt: new Date().toISOString(), stage: "Preparando", progress: 1 });
+    await mkdir(work, { recursive: true });
+    const total = projectDuration(project) || 1;
+    let done = 0;
+    const segments = [];
+    for (const [i, clip] of project.clips.entries()) {
+      const media = await getMedia(clip.mediaId);
+      const output = join(work, "seg-" + String(i).padStart(4, "0") + ".mkv");
+      const { args, seconds } = segmentArgs({ clip, media, project, output });
+      const label = "Clipe " + (i + 1) + "/" + project.clips.length;
+      await progress(2 + (done / total) * 83, label, true);
+      await runFfmpeg(args, { signal: controller.signal, onTime: t => { progress(2 + ((done + Math.min(t, seconds)) / total) * 83, label); } });
+      done += seconds;
+      segments.push(output);
+    }
+    await progress(86, "Juntando cortes", true);
+    const list = join(work, "list.txt");
+    await writeFile(list, segments.map(s => "file '" + s.replace(/'/g, "'\\''") + "'").join("\n") + "\n");
+    const joined = join(work, "joined.mkv");
+    await runFfmpeg(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", joined], { signal: controller.signal });
+    const exactDuration = project.clips.reduce((s, c) => s + clipFrames(c, project.fps), 0) / project.fps;
+    const tracks = [];
+    for (const t of project.tracks) if (t.start < exactDuration) tracks.push({ ...t, media: await getMedia(t.mediaId) });
+    await progress(90, tracks.length ? "Mixando " + tracks.length + " faixa(s) de áudio" : "Finalizando áudio", true);
+    const tmpOut = join(work, "final.mp4");
+    await runFfmpeg(finalArgs({ joined, tracks, project, duration: exactDuration, output: tmpOut }),
+      { signal: controller.signal, onTime: t => { progress(90 + Math.min(1, t / exactDuration) * 8, null); } });
+    const info = await probeMedia(tmpOut);
+    if (!info.hasVideo || !info.hasAudio) throw Object.assign(new Error("Arquivo final sem vídeo ou sem áudio."), { code: "QA_FAILED" });
+    if (Math.abs(info.duration - exactDuration) > 0.25) throw Object.assign(new Error("Duração final " + info.duration.toFixed(2) + " s diferente da esperada " + exactDuration.toFixed(2) + " s."), { code: "QA_FAILED" });
+    await rename(tmpOut, renderFilePath(id));
+    const st = await stat(renderFilePath(id));
+    await update({
+      status: "completed", progress: 100, stage: "Pronto", finishedAt: new Date().toISOString(),
+      output: { size: st.size, sha256: await sha256File(renderFilePath(id)), duration: Math.round(info.duration * 1000) / 1000,
+        width: info.width, height: info.height, fps: project.fps }
+    });
+  } catch (error) {
+    const canceled = controller.signal.aborted || error.code === "CANCELED";
+    await update({
+      status: canceled ? "canceled" : "failed", stage: canceled ? "Cancelado" : "Falhou",
+      error: canceled ? null : String(error.message || error).slice(0, 1200), finishedAt: new Date().toISOString()
+    });
+  } finally {
+    active.delete(id);
+    await rm(work, { recursive: true, force: true }).catch(() => {});
+    await pruneOldRenders().catch(() => {});
+  }
+}
+
+async function pruneOldRenders() {
+  const keep = Math.max(3, Number(process.env.CUT_KEEP_RENDERS || 30));
+  const done = (await listRenders({ limit: 1000 })).filter(r => ["completed", "failed", "canceled"].includes(r.status));
+  for (const r of done.slice(keep)) {
+    await rm(renderFilePath(r.id), { force: true });
+    await rm(join(rendersDir(), r.id + ".json"), { force: true });
+  }
+}
+
+/* ---------------- public view + signed downloads ---------------- */
+
+export function publicRender(r) {
+  const { snapshot, ...rest } = r;
+  return { ...rest, clipCount: snapshot?.clips?.length ?? null, trackCount: snapshot?.tracks?.length ?? null };
+}
+
+const linkKey = randomBytes(32);
+const LINK_LIFE = 30 * 60 * 1000;
+const sign = (id, exp) => createHmac("sha256", linkKey).update("cut:" + id + ":" + exp).digest("hex");
+export function publicBaseUrl() {
+  return String(process.env.MEDIAFORGE_PUBLIC_URL || process.env.MEDIAFORGE_OAUTH_ISSUER || "https://unificmedia.salevo.site").replace(/\/+$/, "");
+}
+export function signedRenderUrl(id) {
+  const exp = Date.now() + LINK_LIFE;
+  return { url: publicBaseUrl() + "/v1/cut-download/" + id + "?expires=" + exp + "&signature=" + sign(id, exp), expiresAt: new Date(exp).toISOString() };
+}
+export function verifyRenderSignature(id, expires, signature) {
+  if (!ID.test(id) || !/^\d{13}$/.test(expires || "") || !/^[a-f0-9]{64}$/.test(signature || "")) return false;
+  const exp = Number(expires);
+  if (exp < Date.now() || exp > Date.now() + LINK_LIFE) return false;
+  const a = Buffer.from(sign(id, exp), "hex"), b = Buffer.from(signature, "hex");
+  return a.length === b.length && timingSafeEqual(a, b);
+}

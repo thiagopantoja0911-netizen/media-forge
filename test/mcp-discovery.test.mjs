@@ -113,7 +113,10 @@ test("OAuth-protected MCP discovers tools in both 2026 stateless and legacy prot
       "frame_lab_capabilities", "frame_lab_create_project", "frame_lab_list_projects",
       "frame_lab_start_upload", "frame_lab_upload_chunk", "frame_lab_upload_status",
       "frame_lab_finish_upload", "frame_lab_analyze", "frame_lab_status",
-      "frame_lab_report", "frame_lab_render", "frame_lab_compare"
+      "frame_lab_report", "frame_lab_render", "frame_lab_compare",
+      "cut_status", "cut_list_media", "cut_upload_start", "cut_upload_chunk", "cut_upload_finish",
+      "cut_list_projects", "cut_create_project", "cut_get_project", "cut_update_project",
+      "cut_render", "cut_get_render", "cut_list_renders"
     ]);
     for (const tool of modernList.data.result.tools) {
       assert.equal(tool.inputSchema.type, "object");
