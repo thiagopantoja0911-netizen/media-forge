@@ -69,12 +69,12 @@ export async function probeMedia(path) {
 export async function makeThumbnail(input, output, record) {
   const ffmpeg = mediaBinaries().ffmpegPath;
   if (record.kind === "audio") {
-    await run(ffmpeg, ["-v", "error", "-y", "-i", input, "-filter_complex",
+    await run(ffmpeg, ["-v", "error", "-y", "-threads", "1", "-filter_complex_threads", "1", "-i", input, "-filter_complex",
       "aformat=channel_layouts=mono,showwavespic=s=480x72:colors=#38bdf8", "-frames:v", "1", output], { timeoutMs: 60_000 });
     return true;
   }
   const at = record.kind === "video" ? Math.min(1, Math.max(0, (record.duration || 0) * 0.25)) : 0;
-  await run(ffmpeg, ["-v", "error", "-y", ...(record.kind === "video" ? ["-ss", String(at)] : []), "-i", input,
+  await run(ffmpeg, ["-v", "error", "-y", "-threads", "1", "-filter_threads", "1", ...(record.kind === "video" ? ["-ss", String(at)] : []), "-i", input,
     "-frames:v", "1", "-vf", "scale=240:-2:flags=bilinear", output], { timeoutMs: 60_000 });
   return true;
 }
@@ -82,7 +82,7 @@ export async function makeThumbnail(input, output, record) {
 // Runs ffmpeg with -progress on stdout; onTime(seconds) is called as encoding advances.
 export function runFfmpeg(args, { onTime, signal, timeoutMs = 30 * 60_000 } = {}) {
   let buffer = "";
-  return run(mediaBinaries().ffmpegPath, ["-hide_banner", "-nostdin", "-progress", "pipe:1", "-nostats", ...args], {
+  return run(mediaBinaries().ffmpegPath, ["-hide_banner", "-nostdin", "-filter_threads", "1", "-filter_complex_threads", "1", "-progress", "pipe:1", "-nostats", ...args], {
     timeoutMs, signal,
     onStdout: chunk => {
       buffer += chunk;

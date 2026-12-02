@@ -14,7 +14,11 @@ import {
 } from "./cut-store.mjs";
 
 const SAMPLE_RATE = 48000;
-const threads = () => String(Math.max(1, Math.min(8, Number(process.env.CUT_FFMPEG_THREADS || 2))));
+// Shared hosting (CloudLinux LVE) caps threads per account; ffmpeg's automatic
+// per-core decoder/filter threads then fail with "Invalid argument" (-22).
+// Keep every stage single-threaded unless CUT_FFMPEG_THREADS says otherwise.
+const threads = () => String(Math.max(1, Math.min(8, Number(process.env.CUT_FFMPEG_THREADS || 1))));
+const IN = ["-threads", "1"]; // decoder threads, placed before each -i
 const preset = () => (["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"].includes(process.env.CUT_X264_PRESET) ? process.env.CUT_X264_PRESET : "veryfast");
 const fmt = n => (Math.round(n * 1e6) / 1e6).toString();
 
@@ -41,13 +45,13 @@ export function segmentArgs({ clip, media, project, output }) {
   const srcSeconds = seconds * speed;
   const args = ["-y", "-v", "error"];
   if (media.kind === "image") {
-    args.push("-loop", "1", "-framerate", String(fps), "-t", fmt(seconds + 1 / fps), "-i", mediaFilePath(media));
+    args.push(...IN, "-loop", "1", "-framerate", String(fps), "-t", fmt(seconds + 1 / fps), "-i", mediaFilePath(media));
   } else {
-    args.push("-ss", fmt(clip.in), "-t", fmt(srcSeconds + 2 / fps), "-i", mediaFilePath(media));
+    args.push(...IN, "-ss", fmt(clip.in), "-t", fmt(srcSeconds + 2 / fps), "-i", mediaFilePath(media));
   }
   const useClipAudio = media.kind === "video" && media.hasAudio && !project.clipAudio.muted
     && (clip.volume ?? 1) * project.clipAudio.volume > 0;
-  if (!useClipAudio) args.push("-f", "lavfi", "-t", fmt(seconds + 0.1), "-i", "anullsrc=r=" + SAMPLE_RATE + ":cl=stereo");
+  if (!useClipAudio) args.push(...IN, "-f", "lavfi", "-t", fmt(seconds + 0.1), "-i", "anullsrc=r=" + SAMPLE_RATE + ":cl=stereo");
   const fit = project.fit === "contain"
     ? "scale=" + W + ":" + H + ":force_original_aspect_ratio=decrease:flags=bicubic,pad=" + W + ":" + H + ":(ow-iw)/2:(oh-ih)/2:color=black"
     : "scale=" + W + ":" + H + ":force_original_aspect_ratio=increase:flags=bicubic,crop=" + W + ":" + H;
@@ -61,6 +65,7 @@ export function segmentArgs({ clip, media, project, output }) {
     "apad", "atrim=end_sample=" + samples, "asetpts=PTS-STARTPTS[a]"].join(",");
   args.push("-filter_complex", v + ";" + a, "-map", "[v]", "-map", "[a]",
     "-c:v", "libx264", "-preset", preset(), "-crf", "19", "-pix_fmt", "yuv420p", "-profile:v", "high",
+    "-x264-params", "threads=" + threads() + ":lookahead-threads=1",
     "-g", String(fps * 2), "-r", String(fps), "-frames:v", String(frames), "-threads", threads(),
     "-c:a", "pcm_s16le", "-ar", String(SAMPLE_RATE), "-ac", "2", output);
   return { args, frames, seconds };
@@ -68,12 +73,12 @@ export function segmentArgs({ clip, media, project, output }) {
 
 // Pure: ffmpeg args for the final mix. tracks carry their media records.
 export function finalArgs({ joined, tracks, project, duration, output }) {
-  const args = ["-y", "-v", "error", "-i", joined];
+  const args = ["-y", "-v", "error", ...IN, "-i", joined];
   const chains = [];
   const labels = ["[0:a]"];
   tracks.forEach((t, i) => {
     const len = t.out - t.in;
-    args.push("-ss", fmt(t.in), "-t", fmt(len + 0.05), "-i", mediaFilePath(t.media));
+    args.push(...IN, "-ss", fmt(t.in), "-t", fmt(len + 0.05), "-i", mediaFilePath(t.media));
     const f = ["[" + (i + 1) + ":a]asetpts=PTS-STARTPTS", "aresample=" + SAMPLE_RATE,
       "aformat=sample_fmts=fltp:channel_layouts=stereo", "atrim=duration=" + fmt(len)];
     if (t.fadeIn > 0) f.push("afade=t=in:st=0:d=" + fmt(Math.min(t.fadeIn, len)));
@@ -182,7 +187,7 @@ async function processRender(id) {
     const list = join(work, "list.txt");
     await writeFile(list, segments.map(s => "file '" + s.replace(/'/g, "'\\''") + "'").join("\n") + "\n");
     const joined = join(work, "joined.mkv");
-    await runFfmpeg(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", joined], { signal: controller.signal });
+    await runFfmpeg(["-y", "-v", "error", ...IN, "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", joined], { signal: controller.signal });
     const exactDuration = project.clips.reduce((s, c) => s + clipFrames(c, project.fps), 0) / project.fps;
     const tracks = [];
     for (const t of project.tracks) if (t.start < exactDuration) tracks.push({ ...t, media: await getMedia(t.mediaId) });

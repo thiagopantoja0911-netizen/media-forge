@@ -62,6 +62,9 @@ test("segment args: exact frame count, cover crop and speed", () => {
   assert.match(graph, /trim=end_frame=30/);
   assert.match(graph, /atempo=1\.5/);
   assert.equal(args[args.indexOf("-frames:v") + 1], "30");
+  // shared hosting: decoder threads pinned before every input
+  args.forEach((v, i) => { if (v === "-i") assert.ok(args.slice(0, i).lastIndexOf("-threads") > args.slice(0, i).lastIndexOf("-i")); });
+  assert.match(args[args.indexOf("-x264-params") + 1], /threads=1/);
 });
 
 test("final args: delays and mixes tracks without normalization", () => {
