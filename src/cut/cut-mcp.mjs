@@ -87,11 +87,11 @@ export const CUT_MCP_TOOLS = [
   { name: "cut_status", description: "Estado do editor de cortes online do MediaForge (render ffmpeg no servidor, sem worker Windows) e limites.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} } },
   { name: "cut_list_media", description: "Lista mídias do editor (vídeo, áudio, imagem) com id, duração, resolução e se tem som. Itens library=true são a biblioteca de SFX pronta (whoosh, pop, ding, boom, riser…).",
-    inputSchema: { type: "object", additionalProperties: false, properties: { kind: { type: "string", enum: ["video", "audio", "image"] } } } },
+    inputSchema: { type: "object", additionalProperties: false, properties: { kind: { type: "string", enum: ["video", "audio", "image"] }, project_id: { type: "string", pattern: HEX, description: "Só a mídia deste projeto (mais a biblioteca de SFX)." } } } },
   { name: "cut_upload_start", description: "Inicia envio de uma mídia em blocos (MP4/MOV/WEBM/MP3/M4A/WAV/OGG/PNG/JPG). Depois chame cut_upload_chunk em ordem e cut_upload_finish.",
     inputSchema: { type: "object", additionalProperties: false, required: ["filename", "total_bytes"], properties: {
       filename: { type: "string", maxLength: 120 }, total_bytes: { type: "integer", minimum: 16, maximum: LIMITS.uploadBytes },
-      sha256: { type: "string", pattern: "^[a-f0-9]{64}$" } } } },
+      sha256: { type: "string", pattern: "^[a-f0-9]{64}$" }, project_id: { type: "string", pattern: HEX, description: "Projeto dono da mídia." } } } },
   { name: "cut_upload_chunk", description: "Envia um bloco base64 (até 512 KiB decodificado) no offset exato informado pelo servidor.",
     inputSchema: { type: "object", additionalProperties: false, required: ["upload_id", "offset", "base64"], properties: {
       upload_id: { type: "string", pattern: HEX }, offset: { type: "integer", minimum: 0 }, base64: { type: "string", maxLength: 700000 } } } },
@@ -177,8 +177,8 @@ function renderSummary(r) {
 export async function executeCutMcp(name, args = {}) {
   switch (name) {
     case "cut_status": return { ok: true, renderer: cutHealth(), limits: LIMITS, editorUrl: publicBaseUrl() + "/cortes" };
-    case "cut_list_media": return { ok: true, media: (await listMedia({ kind: args.kind })).map(mediaSummary) };
-    case "cut_upload_start": return { ok: true, ...(await startUpload({ filename: args.filename, totalBytes: args.total_bytes, sha256: args.sha256 })), maxChunkBytes: 512 * 1024 };
+    case "cut_list_media": return { ok: true, media: (await listMedia({ kind: args.kind, projectId: args.project_id })).map(mediaSummary) };
+    case "cut_upload_start": return { ok: true, ...(await startUpload({ filename: args.filename, totalBytes: args.total_bytes, sha256: args.sha256, projectId: args.project_id })), maxChunkBytes: 512 * 1024 };
     case "cut_upload_chunk": {
       const b64 = String(args.base64 || "");
       if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) throw httpError(422, "base64 inválido.", "INVALID_BASE64");

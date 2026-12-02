@@ -117,6 +117,7 @@ async function openProject(id) {
   project.overlays = project.overlays || [];
   for (const n of layerEls.values()) n.remove(); layerEls.clear();
   state.project = project; state.undo = []; state.redo = []; state.selected = null; state.dirty = state.savedDirty = 0;
+  await refreshMedia();
   history.replaceState(null, "", "/cortes?project=" + id);
   $("#titleInput").value = project.title; $("#projectSelect").value = id;
   pause(); state.t = 0; fitZoom(); renderAll(); seek(0); setSaveState("ok");
@@ -127,7 +128,7 @@ async function newProject() {
   state.project = null; await refreshProjectList(false); await openProject(project.id);
 }
 async function refreshMedia() {
-  const { media: list } = await api("/media");
+  const { media: list } = await api("/media" + (P() ? "?projectId=" + P().id : ""));
   state.media = new Map(list.map(m => [m.id, m]));
   renderMedia(); renderAll();
 }
@@ -138,7 +139,7 @@ async function uploadFile(file) {
   $("#uploads").append(row);
   const bar = row.querySelector("i");
   try {
-    const start = await api("/uploads", { method: "POST", body: { filename: file.name, size: file.size } });
+    const start = await api("/uploads", { method: "POST", body: { filename: file.name, size: file.size, projectId: P()?.id } });
     let chunk = start.chunkBytes || 4 * 1024 * 1024, offset = 0;
     while (offset < file.size) {
       const part = file.slice(offset, offset + chunk);
@@ -1073,6 +1074,17 @@ function bind() {
   $("#rendersButton").onclick = openRenders;
   $("#closeRenders").onclick = () => { $("#rendersModal").hidden = true; clearTimeout(renderPoll); };
   $("#newProject").onclick = newProject;
+  $("#deleteProject").onclick = async () => {
+    if (!P()) return;
+    if (!confirm("Apagar o projeto \"" + P().title + "\" e as mídias enviadas para ele? Não dá para desfazer.")) return;
+    try {
+      const id = P().id; clearTimeout(saveTimer); state.dirty = state.savedDirty;
+      await api("/projects/" + id, { method: "DELETE" });
+      state.project = null; history.replaceState(null, "", "/cortes");
+      await refreshProjectList(true);
+      toast("Projeto apagado.");
+    } catch (e) { toast(e.message, true); }
+  };
   $("#projectSelect").onchange = e => openProject(e.target.value);
   $("#titleInput").addEventListener("change", e => { if (P()) commit(() => { P().title = e.target.value.trim() || "Sem título"; }); });
   $("#fileInput").addEventListener("change", e => { uploadMany([...e.target.files]); e.target.value = ""; });
