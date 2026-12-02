@@ -34,6 +34,10 @@ export const FONTS = Object.freeze({
 export const ANIMS = new Set(["none", "fade", "slide-up", "slide-down", "slide-left", "slide-right", "pop", "typewriter"]);
 export const FILTERS = new Set(["none", "vivid", "warm", "cool", "bw", "vintage", "cinema", "fade"]);
 export const TRANSITIONS = new Set(["cut", "dip-black", "dip-white", "flash"]);
+export const EASES = new Set(["linear", "in", "out", "inout"]);
+export const CAPTION_MODES = new Set(["highlight", "pop", "word", "karaoke"]);
+const HEXC = /^#[0-9a-f]{6}$/i;
+const color = (v, d) => HEXC.test(v ?? "") ? v.toLowerCase() : d;
 export const FORMATS = Object.freeze({
   "9:16": { width: 1080, height: 1920 },
   "16:9": { width: 1920, height: 1080 },
@@ -327,6 +331,20 @@ export async function normalizeCutProject(input, mediaLookup) {
       };
       if (a.brightness !== 0 || a.contrast !== 1 || a.saturation !== 1) clip.adjust = a;
     }
+    if (Array.isArray(raw.cam) && raw.cam.length) {
+      const len = (clip.out - clip.in) / (clip.speed || 1);
+      if (raw.cam.length > 40) throw httpError(422, "Clipe " + (i + 1) + ": máximo 40 keyframes de câmera.", "TOO_MANY_KEYFRAMES");
+      clip.cam = raw.cam.map((k, j) => ({
+        t: num(Math.min(Number(k.t ?? 0), len), "clips[" + i + "].cam[" + j + "].t", { min: 0, max: len }),
+        zoom: num(k.zoom ?? 1, "clips[" + i + "].cam[" + j + "].zoom", { min: 1, max: 5 }),
+        x: num(k.x ?? 0, "clips[" + i + "].cam[" + j + "].x", { min: -0.5, max: 0.5 }),
+        y: num(k.y ?? 0, "clips[" + i + "].cam[" + j + "].y", { min: -0.5, max: 0.5 }),
+        rotation: num(k.rotation ?? 0, "clips[" + i + "].cam[" + j + "].rotation", { min: -45, max: 45 }),
+        ease: EASES.has(k.ease) ? k.ease : "inout"
+      })).sort((a, b) => a.t - b.t);
+    }
+    if (raw.shake !== undefined && Number(raw.shake) > 0) clip.shake = num(raw.shake, "clips[" + i + "].shake", { min: 0, max: 1 });
+    if (raw.motionBlur === true) clip.motionBlur = true;
     if (raw.transition && raw.transition !== "cut") {
       if (!TRANSITIONS.has(raw.transition)) throw httpError(422, "Clipe " + (i + 1) + ": transição inválida.", "INVALID_TRANSITION");
       clip.transition = raw.transition;
@@ -354,7 +372,29 @@ export async function normalizeCutProject(input, mediaLookup) {
   const overlays = [];
   for (const [i, raw] of (p.overlays ?? []).entries()) {
     const where = "overlays[" + i + "]";
-    const type = raw?.type === "image" ? "image" : "text";
+    const type = raw?.type === "image" ? "image" : raw?.type === "caption" ? "caption" : "text";
+    if (type === "caption") {
+      const words = Array.isArray(raw.words) ? raw.words : [];
+      if (!words.length || words.length > 3000) throw httpError(422, "Legenda " + (i + 1) + ": lista de palavras vazia ou grande demais.", "INVALID_CAPTION");
+      const ws = words.map((w, j) => ({
+        w: String(w?.w ?? "").replace(/[\u0000-\u001f\u007f{}\\]/g, "").trim().slice(0, 40),
+        s: num(w?.s, where + ".words[" + j + "].s", { min: 0, max: LIMITS.totalSeconds }),
+        e: num(w?.e, where + ".words[" + j + "].e", { min: 0, max: LIMITS.totalSeconds })
+      })).filter(w => w.w).map(w => ({ ...w, e: Math.max(w.e, w.s + 0.04) })).sort((a, b) => a.s - b.s);
+      if (!ws.length) continue;
+      overlays.push({ id: itemId(raw.id), type, words: ws, start: ws[0].s, end: ws[ws.length - 1].e,
+        x: num(raw.x ?? 0.5, where + ".x", { min: -0.5, max: 1.5 }), y: num(raw.y ?? 0.72, where + ".y", { min: -0.5, max: 1.5 }),
+        opacity: num(raw.opacity ?? 1, where + ".opacity", { min: 0, max: 1 }),
+        font: Object.hasOwn(FONTS, raw.font) ? raw.font : "poppinsblack",
+        size: num(raw.size ?? 0.055, where + ".size", { min: 0.015, max: 0.3 }),
+        color: color(raw.color, "#ffffff"), highlight: color(raw.highlight, "#f5d90a"),
+        stroke: color(raw.stroke, "#000000"), strokeWidth: num(raw.strokeWidth ?? 0.08, where + ".strokeWidth", { min: 0, max: 0.3 }),
+        shadow: raw.shadow !== false, uppercase: raw.uppercase !== false,
+        glowColor: color(raw.glowColor, "#f5d90a"), glowSize: num(raw.glowSize ?? 0, where + ".glowSize", { min: 0, max: 1 }),
+        group: Math.round(num(raw.group ?? 3, where + ".group", { min: 1, max: 8 })),
+        mode: CAPTION_MODES.has(raw.mode) ? raw.mode : "highlight" });
+      continue;
+    }
     const o = { id: itemId(raw?.id), type,
       start: num(raw.start ?? 0, where + ".start", { min: 0, max: LIMITS.totalSeconds }),
       end: num(raw.end ?? (Number(raw.start ?? 0) + 2), where + ".end", { min: 0, max: LIMITS.totalSeconds }),
@@ -377,11 +417,27 @@ export async function normalizeCutProject(input, mediaLookup) {
       o.boxColor = /^#[0-9a-f]{6}$/i.test(raw.boxColor ?? "") ? raw.boxColor.toLowerCase() : "#000000";
       o.uppercase = raw.uppercase === true;
       o.align = ["left", "center", "right"].includes(raw.align) ? raw.align : "center";
+      o.glowColor = color(raw.glowColor, "#ffd84d");
+      o.glowSize = num(raw.glowSize ?? 0, where + ".glowSize", { min: 0, max: 1 });
     } else {
       const m = await media(raw.mediaId);
       if (m.kind !== "image") throw httpError(422, "Camada " + (i + 1) + ": use uma imagem (PNG/JPG/WEBP).", "OVERLAY_NOT_IMAGE");
       o.mediaId = m.id;
       o.width = num(raw.width ?? 0.4, where + ".width", { min: 0.02, max: 2 });
+    }
+    if (Array.isArray(raw.kf) && raw.kf.length) {
+      if (raw.kf.length > 40) throw httpError(422, "Camada " + (i + 1) + ": máximo 40 keyframes.", "TOO_MANY_KEYFRAMES");
+      const len = o.end - o.start;
+      o.kf = raw.kf.map((k, j) => {
+        const w = where + ".kf[" + j + "]";
+        const out = { t: num(Math.min(Number(k.t ?? 0), len), w + ".t", { min: 0, max: len }), ease: EASES.has(k.ease) ? k.ease : "inout" };
+        if (k.x !== undefined) out.x = num(k.x, w + ".x", { min: -0.5, max: 1.5 });
+        if (k.y !== undefined) out.y = num(k.y, w + ".y", { min: -0.5, max: 1.5 });
+        if (k.scale !== undefined) out.scale = num(k.scale, w + ".scale", { min: 0.05, max: 10 });
+        if (k.rotation !== undefined) out.rotation = num(k.rotation, w + ".rotation", { min: -3600, max: 3600 });
+        if (k.opacity !== undefined) out.opacity = num(k.opacity, w + ".opacity", { min: 0, max: 1 });
+        return out;
+      }).sort((a, b) => a.t - b.t);
     }
     overlays.push(o);
   }

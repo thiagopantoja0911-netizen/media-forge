@@ -307,6 +307,11 @@ function applyFrame(t, playing) {
   const m = media(hit.clip.mediaId); if (!m) return;
   const look = clipCss(hit.clip);
   vids.forEach(v => { if (v.style.filter !== look) v.style.filter = look; }); $("#still").style.filter = look;
+  const cs = camStateAt(hit.clip, t - hit.start), sh = hit.clip.shake || 0;
+  const zz = cs.scale + sh * 0.06;
+  const sx = sh ? sh * 0.022 * (Math.sin(t * 21) + 0.6 * Math.sin(t * 37 + 1.3)) : 0, sy = sh ? sh * 0.022 * 0.56 * (Math.sin(t * 19 + 0.7) + 0.6 * Math.sin(t * 33)) : 0;
+  const camT = (cs.scale !== 1 || cs.x || cs.y || cs.rotation || sh) ? "rotate(" + cs.rotation + "deg) translate(" + (-(cs.x + sx) * 100) + "%," + (-(cs.y + sy) * 100) + "%) scale(" + zz + ")" : "";
+  vids.forEach(v => { if (v.style.transform !== camT) v.style.transform = camT; }); $("#still").style.transform = camT;
   const speed = hit.clip.speed || 1;
   const local = hit.clip.in + (t - hit.start) * speed;
   if (m.kind === "image") {
@@ -348,66 +353,132 @@ function renderDip(t, hit) {
 }
 const fontById = id => state.fonts.find(f => f.id === id) || state.fonts[0] || { family: "Anton", k: 1.73, weight: 400 };
 function animWindow(o) {
-  const len = o.end - o.start;
-  const inD = o.animIn === "none" ? 0 : o.animIn === "typewriter" ? Math.min(len * 0.6, Math.max(0.5, (o.text || "").length * 0.045)) : Math.min(0.3, len / 3);
-  const outD = o.animOut === "none" ? 0 : Math.min(0.25, len / 3);
-  return { inD, outD };
+  const len = o.end - o.start, kfMode = o.kf?.length > 0;
+  const animIn = kfMode && o.animIn !== "none" ? "fade" : o.animIn, animOut = kfMode && o.animOut !== "none" ? "fade" : o.animOut;
+  const inD = animIn === "none" ? 0 : animIn === "typewriter" ? Math.min(len * 0.6, Math.max(0.5, (o.text || "").length * 0.045)) : Math.min(0.3, len / 3);
+  const outD = animOut === "none" ? 0 : Math.min(0.25, len / 3);
+  return { inD, outD, animIn, animOut };
+}
+/* keyframes (mirror of src/cut/cut-keyframes.mjs) */
+const KF_FIELDS = ["x", "y", "scale", "rotation", "opacity"];
+function easeV(e, p) { p = clamp(p, 0, 1); return e === "in" ? p * p : e === "out" ? 1 - (1 - p) * (1 - p) : e === "inout" ? (1 - Math.cos(Math.PI * p)) / 2 : p; }
+function kfStates(base, kf) {
+  const st = []; let cur = { ...base };
+  if (!kf.length || kf[0].t > 0) st.push({ t: 0, ease: "linear", ...cur });
+  for (const k of kf) { cur = { ...cur }; for (const f of KF_FIELDS) if (k[f] !== undefined) cur[f] = k[f]; st.push({ ...cur, t: k.t, ease: k.ease || "inout" }); }
+  return st;
+}
+function kfSample(st, t) {
+  if (t <= st[0].t) return { ...st[0] };
+  for (let i = 1; i < st.length; i++) { const a = st[i - 1], b = st[i]; if (t <= b.t) { const p = b.t > a.t ? easeV(b.ease, (t - a.t) / (b.t - a.t)) : 1; const o = {}; for (const f of KF_FIELDS) o[f] = a[f] + (b[f] - a[f]) * p; return o; } }
+  return { ...st[st.length - 1] };
+}
+const overlayBase = o => ({ x: o.x, y: o.y, scale: 1, rotation: 0, opacity: o.opacity });
+function overlayStateAt(o, t) { return o.kf?.length ? kfSample(kfStates(overlayBase(o), o.kf), t - o.start) : overlayBase(o); }
+function camStateAt(c, lt) {
+  if (!c.cam?.length) return { scale: 1, x: 0, y: 0, rotation: 0 };
+  return kfSample(kfStates({ x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }, c.cam.map(k => ({ t: k.t, ease: k.ease, x: k.x, y: k.y, scale: k.zoom, rotation: k.rotation }))), lt);
+}
+/* captions (mirror of captionChunks/captionLine) */
+function captionChunks(o) {
+  const chunks = []; let cur = [];
+  for (const w of o.words) { const prev = cur[cur.length - 1]; if (cur.length && (cur.length >= o.group || w.s - prev.e > 0.6)) { chunks.push(cur); cur = []; } cur.push(w); }
+  if (cur.length) chunks.push(cur);
+  return chunks.map((words, i, all) => { const next = all[i + 1], last = words[words.length - 1]; const end = next ? Math.min(next[0].s, last.e + 0.5) : last.e + 0.3; return { words, start: words[0].s, end: Math.max(end, last.e) }; });
 }
 const layerEls = new Map();
+function styleText(n, span, o, em, f) {
+  n.style.fontFamily = "'" + f.family + "'"; n.style.fontWeight = f.weight; n.style.fontSize = em + "px"; n.style.lineHeight = f.k;
+  n.style.textAlign = o.align || "center"; n.style.color = o.color;
+  const glow = o.glowSize > 0 && !o.box ? ", 0 0 " + (o.glowSize * em * 0.5) + "px " + o.glowColor + ", 0 0 " + (o.glowSize * em) + "px " + o.glowColor : "";
+  if (o.box) { span.style.background = o.boxColor; span.style.padding = "0 .28em"; n.style.webkitTextStroke = "0"; n.style.textShadow = "none"; }
+  else {
+    span.style.background = "none"; span.style.padding = "0";
+    n.style.webkitTextStroke = (2 * o.strokeWidth * em) + "px " + o.stroke;
+    n.style.textShadow = (o.shadow ? (em * 0.05) + "px " + (em * 0.05) + "px 0 rgba(0,0,0,.6)" : "0 0 0 transparent") + glow;
+  }
+}
 function renderLayers(t) {
   const box = $("#layers"), p = P(); if (!p) return;
   const W = box.clientWidth, H = box.clientHeight; if (!W || !H) return;
   const live = new Set();
   p.overlays.forEach((o, z) => {
     if (t < o.start || t >= o.end) return;
+    let chunk = null, wi = -1;
+    if (o.type === "caption") {
+      chunk = captionChunks(o).find(c => t >= c.start && t < c.end); if (!chunk) return;
+      wi = chunk.words.findLastIndex(w => w.s <= t); if (wi < 0) return;
+    }
     live.add(o.id);
     let n = layerEls.get(o.id);
     if (!n || n.dataset.type !== o.type) {
       n?.remove();
-      n = el("div", { class: "layer " + o.type, "data-id": o.id, "data-type": o.type });
+      n = el("div", { class: "layer " + (o.type === "caption" ? "text" : o.type), "data-id": o.id, "data-type": o.type });
       if (o.type === "image") n.append(el("img", { alt: "" })); else n.append(el("span"));
       n.addEventListener("pointerdown", e => dragLayer(e, o.id));
       box.append(n); layerEls.set(o.id, n);
     }
     n.style.zIndex = 10 + z;
     n.classList.toggle("sel", state.selected?.id === o.id);
-    const { inD, outD } = animWindow(o);
+    const st = overlayStateAt(o, t);
+    const { inD, outD, animIn, animOut } = o.type === "caption" ? { inD: 0, outD: 0 } : animWindow(o);
     const pin = inD ? clamp((t - o.start) / inD, 0, 1) : 1, pout = outD ? clamp((o.end - t) / outD, 0, 1) : 1;
-    let alpha = o.opacity, dx = 0, dy = 0, sc = 1;
+    let alpha = st.opacity, dx = 0, dy = 0, sc = st.scale;
     const slide = { "slide-up": [0, 0.05 * H], "slide-down": [0, -0.05 * H], "slide-left": [0.08 * W, 0], "slide-right": [-0.08 * W, 0] };
     if (pin < 1) {
-      if (o.animIn === "fade") alpha *= pin;
-      else if (slide[o.animIn]) { alpha *= Math.min(1, pin / 0.6); dx += slide[o.animIn][0] * (1 - pin); dy += slide[o.animIn][1] * (1 - pin); }
-      else if (o.animIn === "pop") { alpha *= Math.min(1, pin / 0.4); sc = pin < 0.65 ? 0.3 + 0.82 * pin / 0.65 : 1.12 - 0.12 * (pin - 0.65) / 0.35; }
+      if (animIn === "fade") alpha *= pin;
+      else if (slide[animIn]) { alpha *= Math.min(1, pin / 0.6); dx += slide[animIn][0] * (1 - pin); dy += slide[animIn][1] * (1 - pin); }
+      else if (animIn === "pop") { alpha *= Math.min(1, pin / 0.4); sc *= pin < 0.65 ? 0.3 + 0.82 * pin / 0.65 : 1.12 - 0.12 * (pin - 0.65) / 0.35; }
     }
     if (pout < 1) {
-      if (o.animOut === "fade") alpha *= pout;
-      else if (slide[o.animOut]) { alpha *= Math.min(1, pout / 0.6); dx -= slide[o.animOut][0] * (1 - pout); dy -= slide[o.animOut][1] * (1 - pout); }
-      else if (o.animOut === "pop") { alpha *= Math.min(1, pout / 0.5); sc *= 1 - 0.8 * (1 - pout); }
+      if (animOut === "fade") alpha *= pout;
+      else if (slide[animOut]) { alpha *= Math.min(1, pout / 0.6); dx -= slide[animOut][0] * (1 - pout); dy -= slide[animOut][1] * (1 - pout); }
+      else if (animOut === "pop") { alpha *= Math.min(1, pout / 0.5); sc *= 1 - 0.8 * (1 - pout); }
     }
     const anchor = o.type === "text" && o.align === "left" ? "0%" : o.type === "text" && o.align === "right" ? "-100%" : "-50%";
-    n.style.left = (o.x * W) + "px"; n.style.top = (o.y * H) + "px"; n.style.opacity = alpha;
-    n.style.transform = "translate(" + dx + "px," + dy + "px) translate(" + anchor + ",-50%) scale(" + sc + ")";
+    n.style.left = (st.x * W) + "px"; n.style.top = (st.y * H) + "px"; n.style.opacity = alpha;
+    n.style.transform = "translate(" + dx + "px," + dy + "px) translate(" + anchor + ",-50%) rotate(" + st.rotation + "deg) scale(" + sc + ")";
     if (o.type === "image") {
       const m = media(o.mediaId); const img = n.firstChild;
       if (m && img.dataset.src !== m.fileUrl) { img.src = m.fileUrl; img.dataset.src = m.fileUrl; }
       n.style.width = (o.width * W) + "px";
-    } else {
-      const f = fontById(o.font), em = o.size * H, span = n.firstChild;
-      let text = o.uppercase ? o.text.toLocaleUpperCase("pt-BR") : o.text;
-      if (o.animIn === "typewriter" && pin < 1) text = [...text].slice(0, Math.floor([...text].length * pin)).join("");
-      if (span.textContent !== text) span.textContent = text;
-      n.style.fontFamily = "'" + f.family + "'"; n.style.fontWeight = f.weight; n.style.fontSize = em + "px"; n.style.lineHeight = f.k;
-      n.style.textAlign = o.align; n.style.color = o.color;
-      if (o.box) { span.style.background = o.boxColor; span.style.padding = "0 .28em"; n.style.webkitTextStroke = "0"; n.style.textShadow = "none"; }
-      else {
-        span.style.background = "none"; span.style.padding = "0";
-        n.style.webkitTextStroke = (2 * o.strokeWidth * em) + "px " + o.stroke;
-        n.style.textShadow = o.shadow ? (em * 0.05) + "px " + (em * 0.05) + "px 0 rgba(0,0,0,.6)" : "none";
-      }
+      return;
     }
+    const f = fontById(o.font), em = o.size * H, span = n.firstChild;
+    styleText(n, span, o, em, f);
+    if (o.type === "caption") {
+      const up = w => o.uppercase ? w.toLocaleUpperCase("pt-BR") : w;
+      const key = chunk.start + ":" + wi + ":" + o.mode + o.highlight + o.color;
+      if (span.dataset.key !== key) {
+        span.dataset.key = key; span.textContent = "";
+        let len = 0;
+        const words = o.mode === "word" ? [chunk.words[wi]] : chunk.words;
+        words.forEach((w, j) => {
+          const idx = o.mode === "word" ? wi : j;
+          if (j > 0) { if (len + w.w.length > 16) { span.append(document.createElement("br")); len = 0; } else span.append(" "); }
+          len += w.w.length + 1;
+          const active = idx === wi, past = idx < wi;
+          const s2 = el("span", {}, up(w.w));
+          if (active || (o.mode === "karaoke" && past)) s2.style.color = o.highlight;
+          if (active && (o.mode === "pop" || o.mode === "word")) { s2.style.display = "inline-block"; s2.animate([{ transform: "scale(" + (o.mode === "word" ? 0.7 : 1.25) + ")" }, { transform: "scale(1)" }], { duration: 120 }); }
+          span.append(s2);
+        });
+      }
+      return;
+    }
+    let text = o.uppercase ? o.text.toLocaleUpperCase("pt-BR") : o.text;
+    if (animIn === "typewriter" && pin < 1) text = [...text].slice(0, Math.floor([...text].length * pin)).join("");
+    if (span.textContent !== text) span.textContent = text;
   });
   for (const [id, n] of layerEls) if (!live.has(id)) { n.remove(); layerEls.delete(id); }
+}
+function upsertKf(o, t, values) {
+  o.kf = o.kf || [];
+  const rel = r3(clamp(t - o.start, 0, o.end - o.start));
+  let k = o.kf.find(k => Math.abs(k.t - rel) < 0.02);
+  if (!k) { k = { t: rel, ease: "inout", ...overlayStateAt(o, t) }; delete k.t0; o.kf.push(k); o.kf.sort((a, b) => a.t - b.t); k.t = rel; }
+  Object.assign(k, values);
+  return k;
 }
 function dragLayer(e, id) {
   if (e.button !== 0) return;
@@ -415,13 +486,14 @@ function dragLayer(e, id) {
   const o = P().overlays.find(x => x.id === id); if (!o) return;
   pause();
   state.selected = { type: "overlay", id }; renderInspector(); renderTimeline();
-  const box = $("#layers").getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY, ox = o.x, oy = o.y, before = snapshot();
+  const box = $("#layers").getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY, before = snapshot();
+  const st0 = overlayStateAt(o, state.t);
   let moved = false;
   const mv = ev => {
     moved = true;
-    o.x = r3(clamp(ox + (ev.clientX - x0) / box.width, -0.5, 1.5));
-    o.y = r3(clamp(oy + (ev.clientY - y0) / box.height, -0.5, 1.5));
-    if (Math.abs(o.x - 0.5) < 0.012) o.x = 0.5;
+    let nx = r3(clamp(st0.x + (ev.clientX - x0) / box.width, -0.5, 1.5)), ny = r3(clamp(st0.y + (ev.clientY - y0) / box.height, -0.5, 1.5));
+    if (Math.abs(nx - 0.5) < 0.012) nx = 0.5;
+    if (o.kf?.length) upsertKf(o, state.t, { x: nx, y: ny }); else { o.x = nx; o.y = ny; }
     renderLayers(state.t);
   };
   const up = () => {
@@ -512,21 +584,29 @@ function renderTimeline() {
   const starts = clipStarts();
   p.clips.forEach((c, i) => {
     const m = media(c.mediaId);
-    lv.append(block("clip", X(starts[i]), X(clipLen(c)), (m?.name || "mídia ausente") + " · " + clipLen(c).toFixed(2) + "s", c, "clip"));
+    const b = block("clip", X(starts[i]), X(clipLen(c)), (m?.name || "mídia ausente") + " · " + clipLen(c).toFixed(2) + "s", c, "clip");
+    for (const k of c.cam || []) b.append(el("i", { class: "kfd", style: "left:" + (X(k.t) - 4) + "px", title: "câmera " + k.t.toFixed(2) + "s" }));
+    lv.append(b);
   });
+  for (const bt of state.beats || []) $("#ruler").append(el("i", { class: "beat", style: "left:" + X(bt) + "px" }));
   for (const lane of Object.values(ROLE_LANE)) $(lane).textContent = "";
   for (const t of p.tracks) {
     const m = media(t.mediaId);
     $(ROLE_LANE[t.role]).append(block(t.role, X(t.start), X(t.out - t.in), (m?.name || "áudio ausente"), t, "track"));
   }
   const lo = $("#laneOverlay"); lo.textContent = "";
-  const rowEnd = [-1, -1];
+  const rowEnd = [];
   [...p.overlays].sort((a, b) => a.start - b.start).forEach(o => {
-    let row = rowEnd.findIndex(e => o.start >= e - 1e-6); if (row < 0) row = rowEnd[0] <= rowEnd[1] ? 0 : 1;
+    let row = rowEnd.findIndex(e => o.start >= e - 1e-6); if (row < 0) { row = rowEnd.length; rowEnd.push(-1); }
     rowEnd[row] = o.end;
-    const label = o.type === "text" ? "T  " + (o.text || "").replace(/\s+/g, " ") : "🖼 " + (media(o.mediaId)?.name || "imagem");
-    lo.append(block("overlay" + (o.type === "image" ? " img" : "") + (row ? " row1" : ""), X(o.start), X(o.end - o.start), label, o, "overlay"));
+    const label = o.type === "text" ? "T  " + (o.text || "").replace(/\s+/g, " ") : o.type === "caption" ? "💬 Legendas · " + o.words.length + " palavras" : "🖼 " + (media(o.mediaId)?.name || "imagem");
+    const b = block("overlay" + (o.type === "image" ? " img" : o.type === "caption" ? " cap" : ""), X(o.start), X(o.end - o.start), label, o, "overlay");
+    b.style.top = (4 + row * 23) + "px";
+    for (const k of o.kf || []) b.append(el("i", { class: "kfd", style: "left:" + (X(k.t) - 4) + "px", title: "keyframe " + k.t.toFixed(2) + "s" }));
+    lo.append(b);
   });
+  const lh = Math.max(52, rowEnd.length * 23 + 6) + "px";
+  lo.style.height = lh; $("#labOverlay").style.height = lh;
 }
 function renderPlayhead() {
   $("#playhead").style.left = X(state.t) + "px";
@@ -543,6 +623,7 @@ function snapPoints(excludeId) {
   const pts = [0, state.t, total(), ...clipStarts()];
   for (const t of P().tracks) if (t.id !== excludeId) pts.push(t.start, t.start + t.out - t.in);
   for (const o of P().overlays) if (o.id !== excludeId) pts.push(o.start, o.end);
+  if (state.beats) pts.push(...state.beats);
   return pts;
 }
 function snap(sec, excludeId) {
@@ -583,7 +664,11 @@ function startDrag(e, type, item) {
       }
     } else if (type === "overlay") {
       const len = orig.end - orig.start;
-      if (handle === "l") item.start = r3(clamp(snap(orig.start + dx, item.id), 0, orig.end - 0.05));
+      if (item.type === "caption") {
+        const start = r3(Math.max(0, snap(orig.start + dx, item.id))), d = start - orig.start;
+        item.words = orig.words.map(w => ({ ...w, s: r3(w.s + d), e: r3(w.e + d) }));
+        item.start = start; item.end = r3(orig.end + d);
+      } else if (handle === "l") item.start = r3(clamp(snap(orig.start + dx, item.id), 0, orig.end - 0.05));
       else if (handle === "r") item.end = r3(Math.max(orig.start + 0.05, snap(orig.end + dx, item.id)));
       else {
         let start = Math.max(0, orig.start + dx);
@@ -657,6 +742,7 @@ function checkField(label, value, onchange) {
 function overlayInspector(box, o) {
   const edit = fn => commit(fn);
   const live = (fn) => (v, isLive) => { fn(v); if (isLive) renderLayers(state.t); };
+  if (o.type === "caption") return captionInspector(box, o, edit, live);
   box.append(el("h3", {}, o.type === "text" ? "Texto" : "Imagem"), el("div", { class: "sub" }, tc(o.start) + " → " + tc(o.end)));
   if (o.type === "text") {
     const ta = el("textarea", { rows: 3 }); ta.value = o.text;
@@ -673,13 +759,25 @@ function overlayInspector(box, o) {
       checkField("Sombra", o.shadow, v => edit(() => { o.shadow = v; })),
       checkField("MAIÚSCULAS", o.uppercase, v => edit(() => { o.uppercase = v; }))));
     box.append(selectField("Alinhamento", o.align, [["center", "Centro"], ["left", "Esquerda"], ["right", "Direita"]], v => edit(() => { o.align = v; })));
+    if (!o.box) {
+      box.append(rangeField("Glow (brilho)", o.glowSize || 0, live(v => { o.glowSize = v; }), { min: 0, max: 1, step: 0.01 }));
+      if (o.glowSize > 0) box.append(colorField("Cor do glow", o.glowColor || "#ffd84d", v => edit(() => { o.glowColor = v; })));
+    }
   } else {
     box.append(rangeField("Largura", o.width, live(v => { o.width = v; }), { min: 0.03, max: 1.5, step: 0.005 }));
   }
-  box.append(rangeField("Opacidade", o.opacity, live(v => { o.opacity = v; })));
+  const st = overlayStateAt(o, clamp(state.t, o.start, o.end));
+  const kfOn = o.kf?.length > 0;
+  const setProp = (k, v) => { if (kfOn || k === "scale" || k === "rotation") upsertKf(o, clamp(state.t, o.start, o.end), { [k]: v }); else o[k] = v; };
+  box.append(rangeField("Opacidade", st.opacity, live(v => setProp("opacity", v))));
   box.append(el("div", { class: "grid2" },
-    rangeField("Posição X", o.x, live(v => { o.x = v; }), { min: -0.2, max: 1.2, step: 0.005 }),
-    rangeField("Posição Y", o.y, live(v => { o.y = v; }), { min: -0.2, max: 1.2, step: 0.005 })));
+    rangeField("Posição X", st.x, live(v => setProp("x", v)), { min: -0.2, max: 1.2, step: 0.005 }),
+    rangeField("Posição Y", st.y, live(v => setProp("y", v)), { min: -0.2, max: 1.2, step: 0.005 })));
+  box.append(el("div", { class: "grid2" },
+    rangeField("Escala ◆", st.scale, live(v => setProp("scale", v)), { min: 0.1, max: 4, step: 0.01, fmt: v => Math.round(v * 100) + "%" }),
+    rangeField("Rotação ◆", st.rotation, live(v => setProp("rotation", v)), { min: -180, max: 180, step: 1, fmt: v => Math.round(v) + "°" })));
+  keyframeSection(box, o.kf || [], o.start, k => edit(() => { o.kf = (o.kf || []).filter(x => x !== k); if (!o.kf.length) delete o.kf; }),
+    () => edit(() => { upsertKf(o, clamp(state.t, o.start, o.end), {}); }), () => edit(() => { delete o.kf; }));
   box.append(el("div", { class: "btnrow" },
     el("button", { onclick: () => edit(() => { o.x = 0.5; }) }, "Centralizar X"),
     el("button", { onclick: () => edit(() => { o.y = 0.15; }) }, "Topo"),
@@ -696,6 +794,147 @@ function overlayInspector(box, o) {
   box.append(selectField("Entrada", o.animIn, animOpts, v => edit(() => { o.animIn = v; })));
   box.append(selectField("Saída", o.animOut, animOpts.filter(([k]) => k !== "typewriter"), v => edit(() => { o.animOut = v; })));
   box.append(el("div", { class: "btnrow" }, el("button", { onclick: split }, "✂ Dividir"), el("button", { onclick: duplicateSelected }, "Duplicar"), el("button", { class: "danger", onclick: deleteSelected }, "Apagar")));
+}
+function keyframeSection(box, kf, origin, onDelete, onAdd, onClear) {
+  box.append(el("div", { class: "sec" }, "KEYFRAMES ◆"));
+  const list = el("div", { class: "kflist" });
+  const here = kf.find(k => Math.abs(origin + k.t - state.t) < 0.02);
+  kf.forEach(k => list.append(el("button", { class: k === here ? "on" : "", title: "Ir para " + k.t.toFixed(2) + " s", onclick: () => { pause(); seek(origin + k.t); renderInspector(); } }, "◆ " + (origin + k.t).toFixed(2) + "s")));
+  if (!kf.length) list.append(el("span", { class: "muted" }, "Sem keyframes: a camada fica parada (use as animações de entrada/saída)."));
+  box.append(list);
+  box.append(el("div", { class: "btnrow" }, el("button", { onclick: onAdd }, "◆ Keyframe no playhead"),
+    here ? el("button", { class: "danger", onclick: () => onDelete(here) }, "Apagar este ◆") : null,
+    kf.length ? el("button", { onclick: onClear }, "Limpar ◆") : null));
+  if (here) box.append(selectField("Suavização até este ◆", here.ease || "inout", [["inout", "Suave (entra e sai)"], ["out", "Desacelera"], ["in", "Acelera"], ["linear", "Linear"]], v => commit(() => { here.ease = v; })));
+  box.append(el("div", { class: "hint" }, "Mova o playhead, ajuste posição/escala/rotação (ou arraste na prévia): o ◆ é criado ou atualizado nesse instante."));
+}
+const CAPTION_MODES = [["highlight", "Destaca a palavra falada"], ["pop", "Palavra salta (pop)"], ["word", "Uma palavra por vez"], ["karaoke", "Karaokê (vai pintando)"]];
+function captionInspector(box, o, edit, live) {
+  box.append(el("h3", {}, "Legendas"), el("div", { class: "sub" }, o.words.length + " palavras · " + tc(o.start) + " → " + tc(o.end)));
+  const ta = el("textarea", { rows: 5 }); ta.value = o.words.map(w => w.w).join(" ");
+  ta.addEventListener("change", () => edit(() => {
+    const neu = ta.value.split(/\s+/).filter(Boolean).slice(0, 3000); if (!neu.length) return;
+    if (neu.length === o.words.length) o.words = o.words.map((w, i) => ({ ...w, w: neu[i] }));
+    else { // re-spread the new words over the same timeline slots
+      const old = o.words, n = neu.length;
+      o.words = neu.map((w, i) => { const a = old[Math.floor(i * old.length / n)], b = old[Math.min(old.length - 1, Math.floor(((i + 1) * old.length - 1) / n))]; return { w, s: a.s, e: Math.max(b.e, a.s + 0.05) }; });
+    }
+  }));
+  box.append(el("div", { class: "field" }, el("label", {}, "Texto (corrija as palavras; o tempo é mantido)"), ta));
+  box.append(selectField("Estilo", o.mode, CAPTION_MODES, v => edit(() => { o.mode = v; })));
+  box.append(rangeField("Palavras por bloco", o.group, live(v => { o.group = Math.round(v); }), { min: 1, max: 8, step: 1, fmt: v => String(Math.round(v)) }));
+  box.append(selectField("Fonte", o.font, state.fonts.map(f => [f.id, f.label]), v => edit(() => { o.font = v; })));
+  box.append(rangeField("Tamanho", o.size, live(v => { o.size = v; }), { min: 0.02, max: 0.15, step: 0.001, fmt: v => Math.round(v * 1000) / 10 + "%" }));
+  box.append(el("div", { class: "grid2" }, colorField("Cor", o.color, v => edit(() => { o.color = v; })), colorField("Destaque", o.highlight, v => edit(() => { o.highlight = v; }))));
+  box.append(el("div", { class: "grid2" }, colorField("Contorno", o.stroke, v => edit(() => { o.stroke = v; })),
+    rangeField("Espessura", o.strokeWidth, live(v => { o.strokeWidth = v; }), { min: 0, max: 0.25, step: 0.005, fmt: v => Math.round(v * 100) + "" })));
+  box.append(rangeField("Glow", o.glowSize || 0, live(v => { o.glowSize = v; }), { min: 0, max: 1, step: 0.01 }));
+  if (o.glowSize > 0) box.append(colorField("Cor do glow", o.glowColor, v => edit(() => { o.glowColor = v; })));
+  box.append(rangeField("Posição vertical", o.y, live(v => { o.y = v; }), { min: 0.05, max: 0.95, step: 0.005 }));
+  box.append(el("div", { class: "btnrow" }, checkField("MAIÚSCULAS", o.uppercase, v => edit(() => { o.uppercase = v; })), checkField("Sombra", o.shadow, v => edit(() => { o.shadow = v; }))));
+  box.append(el("div", { class: "btnrow" }, el("button", { class: "danger", onclick: deleteSelected }, "Apagar legendas")));
+}
+function cameraInspector(box, it, start) {
+  const len = clipLen(it), lt = clamp(state.t - start, 0, len), inside = state.t >= start - 1e-6 && state.t <= start + len + 1e-6;
+  const edit = fn => commit(fn);
+  box.append(el("div", { class: "sec" }, "CÂMERA E MOVIMENTO"));
+  const preset = (name, cam) => el("button", { onclick: () => edit(() => { it.cam = cam; }) }, name);
+  box.append(el("div", { class: "presets" },
+    preset("Zoom in lento", [{ t: 0, zoom: 1, x: 0, y: 0, rotation: 0, ease: "inout" }, { t: r3(len), zoom: 1.2, x: 0, y: 0, rotation: 0, ease: "inout" }]),
+    preset("Zoom out", [{ t: 0, zoom: 1.25, x: 0, y: 0, rotation: 0, ease: "inout" }, { t: r3(len), zoom: 1, x: 0, y: 0, rotation: 0, ease: "out" }]),
+    preset("Punch-in", [{ t: 0, zoom: 1, x: 0, y: 0, rotation: 0, ease: "linear" }, { t: r3(Math.min(0.18, len)), zoom: 1.3, x: 0, y: 0, rotation: 0, ease: "out" }]),
+    preset("Pan →", [{ t: 0, zoom: 1.2, x: -0.07, y: 0, rotation: 0, ease: "inout" }, { t: r3(len), zoom: 1.2, x: 0.07, y: 0, rotation: 0, ease: "inout" }]),
+    preset("Giro", [{ t: 0, zoom: 1.25, x: 0, y: 0, rotation: -4, ease: "inout" }, { t: r3(len), zoom: 1.25, x: 0, y: 0, rotation: 4, ease: "inout" }])));
+  const cs = camStateAt(it, lt);
+  const upsert = (k, v, isLive) => {
+    if (!inside) return toast("Coloque o playhead dentro deste clipe.");
+    it.cam = it.cam || [];
+    let kf = it.cam.find(c => Math.abs(c.t - lt) < 0.02);
+    if (!kf) { const s0 = camStateAt(it, lt); kf = { t: r3(lt), zoom: r3(s0.scale), x: r3(s0.x), y: r3(s0.y), rotation: r3(s0.rotation), ease: "inout" }; it.cam.push(kf); it.cam.sort((a, b) => a.t - b.t); }
+    kf[k] = v; if (isLive) applyFrame(state.t, state.playing);
+  };
+  box.append(el("div", { class: "grid2" },
+    rangeField("Zoom ◆", cs.scale, (v, l) => upsert("zoom", r3(v), l), { min: 1, max: 3, step: 0.01, fmt: v => Math.round(v * 100) + "%" }),
+    rangeField("Rotação ◆", cs.rotation, (v, l) => upsert("rotation", r3(v), l), { min: -20, max: 20, step: 0.5, fmt: v => v + "°" })));
+  box.append(el("div", { class: "grid2" },
+    rangeField("Pan X ◆", cs.x, (v, l) => upsert("x", r3(v), l), { min: -0.4, max: 0.4, step: 0.005 }),
+    rangeField("Pan Y ◆", cs.y, (v, l) => upsert("y", r3(v), l), { min: -0.4, max: 0.4, step: 0.005 })));
+  const camKf = (it.cam || []).map(k => ({ ...k }));
+  keyframeSection(box, it.cam || [], start, k => edit(() => { it.cam = it.cam.filter(x => x !== k); if (!it.cam.length) delete it.cam; }),
+    () => { if (!inside) return toast("Coloque o playhead dentro deste clipe."); edit(() => upsert("ease", "inout")); }, () => edit(() => { delete it.cam; }));
+  void camKf;
+  box.append(rangeField("Tremida (câmera na mão)", it.shake || 0, (v, l) => { if (v > 0) it.shake = r3(v); else delete it.shake; if (l) applyFrame(state.t, state.playing); }, { min: 0, max: 1, step: 0.01 }));
+  box.append(checkField("Motion blur (rastro de movimento)", it.motionBlur, v => edit(() => { if (v) it.motionBlur = true; else delete it.motionBlur; })));
+}
+const STYLE_PRESETS = {
+  viral: { label: "Viral amarelo", font: "poppinsblack", color: "#ffffff", highlight: "#f5d90a", stroke: "#000000", strokeWidth: 0.09, glowSize: 0, filter: "vivid" },
+  neon: { label: "Neon glow", font: "anton", color: "#ffffff", highlight: "#00e5ff", stroke: "#001a26", strokeWidth: 0.05, glowSize: 0.6, glowColor: "#00e5ff", filter: "cool" },
+  spotify: { label: "Spotify verde", font: "archivo", color: "#ffffff", highlight: "#1ed760", stroke: "#000000", strokeWidth: 0.06, glowSize: 0.4, glowColor: "#1ed760", filter: "cinema" },
+  clean: { label: "Clean branco", font: "poppins", color: "#ffffff", highlight: "#ffffff", stroke: "#000000", strokeWidth: 0, glowSize: 0, filter: "none" },
+  mot: { label: "Motivacional P&B", font: "bebas", color: "#ffffff", highlight: "#ff3b30", stroke: "#000000", strokeWidth: 0.05, glowSize: 0.3, glowColor: "#ffffff", filter: "bw" },
+  quente: { label: "Receita quente", font: "anton", color: "#ffffff", highlight: "#ffb020", stroke: "#3a1a00", strokeWidth: 0.08, glowSize: 0.25, glowColor: "#ffb020", filter: "warm" }
+};
+function applyStylePreset(id) {
+  const ps = STYLE_PRESETS[id]; if (!ps) return;
+  commit(() => {
+    for (const o of P().overlays) {
+      if (o.type === "image") continue;
+      Object.assign(o, { font: ps.font, color: ps.color, stroke: ps.stroke, strokeWidth: ps.strokeWidth, glowSize: ps.glowSize, ...(ps.glowColor ? { glowColor: ps.glowColor } : {}) });
+      if (o.type === "caption") o.highlight = ps.highlight;
+    }
+    for (const c of P().clips) { if (ps.filter === "none") delete c.filter; else c.filter = ps.filter; }
+  });
+  toast("Estilo aplicado: " + ps.label);
+}
+let captionPoll = 0;
+async function autoCaptions() {
+  if (!P()?.clips.length) return toast("Adicione clipes com fala primeiro.", true);
+  await flushSave();
+  try {
+    const { job } = await api("/projects/" + P().id + "/captions", { method: "POST" });
+    const btn = $("#captionButton"); btn.disabled = true;
+    const tick = async () => {
+      const { job: j } = await api("/jobs/" + job.id);
+      btn.textContent = "🗣 " + j.progress + "%";
+      if (j.status === "running") { captionPoll = setTimeout(tick, 1200); return; }
+      btn.disabled = false; btn.textContent = "🗣 Legendas";
+      if (j.status === "failed") return toast("Legendas: " + j.error, true);
+      if (!j.words?.length) return toast("Não encontrei fala nos clipes.", true);
+      const ps = STYLE_PRESETS.viral;
+      const cap = { id: uid(), type: "caption", words: j.words, start: j.words[0].s, end: j.words[j.words.length - 1].e, x: 0.5, y: 0.72, opacity: 1,
+        font: ps.font, size: 0.055, color: ps.color, highlight: ps.highlight, stroke: ps.stroke, strokeWidth: ps.strokeWidth, shadow: true, uppercase: true, glowSize: 0, glowColor: "#f5d90a", group: 3, mode: "highlight" };
+      commit(() => { P().overlays.push(cap); state.selected = { type: "overlay", id: cap.id }; });
+      toast(j.words.length + " palavras transcritas. Corrija o texto no painel à direita se precisar.");
+    };
+    tick();
+  } catch (e) { toast(e.message, true); }
+}
+async function detectBeatsFor(m) {
+  try {
+    toast("Detectando batidas…");
+    const r = await api("/media/" + m.id + "/beats");
+    const tr = state.selected?.type === "track" ? selectedItem() : null;
+    const off = tr ? tr.start - tr.in : 0;
+    state.beats = r.beatTimes.map(b => r3(b + off)).filter(b => b >= 0);
+    state.beatInterval = r.interval;
+    renderTimeline(); renderInspector();
+    toast("≈ " + Math.round(r.bpm) + " BPM · " + state.beats.length + " batidas marcadas (ímã encaixa nelas).");
+  } catch (e) { toast(e.message, true); }
+}
+function cutClipsToBeats() {
+  if (!state.beats?.length) return toast("Detecte as batidas da música primeiro.", true);
+  commit(() => {
+    let t = 0;
+    for (const c of P().clips) {
+      const sp = c.speed || 1, want = t + clipLen(c);
+      const target = state.beats.reduce((best, b) => b > t + 0.15 && Math.abs(b - want) < Math.abs(best - want) ? b : best, want);
+      const m = media(c.mediaId);
+      const maxOut = m?.kind === "image" ? 60 : (m?.duration ?? c.out);
+      c.out = r3(clamp(c.in + (target - t) * sp, c.in + frameDur(), maxOut));
+      t += clipLen(c);
+    }
+  });
+  toast("Cortes encaixados na batida.");
 }
 function clipLookInspector(box, it) {
   const edit = fn => commit(fn);
@@ -730,6 +969,7 @@ function renderInspector() {
       if (m?.hasAudio) box.append(rangeField("Volume do som do clipe", it.volume ?? 1, (v, live) => { it.volume = v; if (live) applyFrame(state.t, state.playing); }, { max: 2 }));
     }
     box.append(el("div", { class: "field" }, el("label", {}, "Duração na timeline"), el("b", {}, clipLen(it).toFixed(3) + " s · " + Math.round(clipLen(it) * p.fps) + " quadros")));
+    cameraInspector(box, it, clipStarts()[idx]);
     clipLookInspector(box, it);
     box.append(el("div", { class: "btnrow" },
       el("button", { onclick: split }, "✂ Dividir (S)"), el("button", { onclick: duplicateSelected }, "Duplicar"),
@@ -743,12 +983,16 @@ function renderInspector() {
     box.append(numField("Trecho: entrada (s)", it.in, v => edit(() => { it.in = r3(clamp(v, 0, it.out - 0.05)); }), { max: m?.duration }));
     box.append(numField("Trecho: saída (s)", it.out, v => edit(() => { it.out = r3(clamp(v, it.in + 0.05, m?.duration ?? v)); }), { max: m?.duration }));
     box.append(el("div", { class: "btnrow" }, el("button", { onclick: () => edit(() => { it.start = r3(state.t); }) }, "Começar no playhead")));
+    if (it.role === "music") box.append(el("div", { class: "btnrow" }, el("button", { onclick: () => detectBeatsFor(m) }, "🥁 Detectar batidas"),
+      state.beats?.length ? el("button", { onclick: cutClipsToBeats }, "✂ Cortar clipes na batida") : null));
     box.append(rangeField("Volume", it.volume, (v, live) => { it.volume = v; if (live) syncAudio(state.t, state.playing); }, { max: 2 }));
     box.append(numField("Fade in (s)", it.fadeIn || 0, v => edit(() => { it.fadeIn = r3(clamp(v, 0, 10)); }), { step: 0.1, max: 10 }));
     box.append(numField("Fade out (s)", it.fadeOut || 0, v => edit(() => { it.fadeOut = r3(clamp(v, 0, 10)); }), { step: 0.1, max: 10 }));
     box.append(el("div", { class: "btnrow" }, el("button", { onclick: split }, "✂ Dividir (S)"), el("button", { onclick: duplicateSelected }, "Duplicar"), el("button", { class: "danger", onclick: deleteSelected }, "Apagar")));
   } else {
     box.append(el("h3", {}, "Projeto"), el("div", { class: "sub" }, p.clips.length + " clipe(s) · " + p.tracks.length + " faixa(s) · " + tc(total())));
+    box.append(el("div", { class: "field" }, el("label", {}, "Estilo rápido (textos, legendas e cor)"),
+      el("div", { class: "presets" }, ...Object.entries(STYLE_PRESETS).map(([id, ps]) => el("button", { onclick: () => applyStylePreset(id) }, ps.label)))));
     box.append(selectField("Formato", p.aspectRatio, [["9:16", "9:16 · Reels/TikTok (1080×1920)"], ["4:5", "4:5 · Feed (1080×1350)"], ["1:1", "1:1 · Quadrado"], ["16:9", "16:9 · YouTube"]], v => edit(() => { p.aspectRatio = v; })));
     box.append(selectField("Quadros por segundo", p.fps, [[24, "24"], [25, "25"], [30, "30"], [60, "60"]], v => edit(() => { p.fps = Number(v); })));
     box.append(selectField("Enquadramento", p.fit, [["cover", "Preencher (corta bordas)"], ["contain", "Caber inteiro (faixas pretas)"]], v => edit(() => { p.fit = v; })));
@@ -822,6 +1066,7 @@ function bind() {
   $("#stepFwd").onclick = () => { pause(); seek(state.t + frameDur()); };
   $("#splitButton").onclick = split;
   $("#addTextButton").onclick = addTextOverlay;
+  $("#captionButton").onclick = autoCaptions;
   $("#undoButton").onclick = () => { if (state.undo.length) { state.redo.push(snapshot()); restore(state.undo.pop()); } };
   $("#redoButton").onclick = () => { if (state.redo.length) { state.undo.push(snapshot()); restore(state.redo.pop()); } };
   $("#renderButton").onclick = startRender;

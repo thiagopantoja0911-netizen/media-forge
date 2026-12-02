@@ -15,6 +15,8 @@ const T = await import("../src/cut/cut-media-tools.mjs");
 const M = await import("../src/cut/cut-mcp.mjs");
 const H = await import("../src/cut/cut-http.mjs");
 const O = await import("../src/cut/cut-overlays.mjs");
+const K = await import("../src/cut/cut-keyframes.mjs");
+const C = await import("../src/cut/cut-captions.mjs");
 
 const hasFfmpeg = T.ffmpegAvailable();
 const ffmpeg = () => T.mediaBinaries().ffmpegPath;
@@ -99,8 +101,48 @@ test("overlays: text sanitized, image must be an image, fonts sized by libass bo
   assert.deepEqual(dip, [R.COLOR_FILTERS.bw, "fade=t=in:st=0:d=0.2:color=white", "fade=t=out:st=1.7:d=0.3:color=black"]);
 });
 
+test("keyframes: inheritance, easing and ffmpeg expressions", () => {
+  const st = K.resolveStates({ x: 0.5, y: 0.5, scale: 1, rotation: 0, opacity: 1 }, [{ t: 1, x: 0.2, ease: "linear" }, { t: 2, scale: 2, ease: "linear" }]);
+  assert.equal(st.length, 3);
+  assert.deepEqual(K.sampleStates(st, 0.5), { t: 0.5, x: 0.35, y: 0.5, scale: 1, rotation: 0, opacity: 1 });
+  assert.equal(K.sampleStates(st, 1.5).scale, 1.5);
+  assert.equal(K.sampleStates(st, 9).x, 0.2);
+  const e = K.piecewiseExpr(st, "x", 10);
+  assert.match(e, /^if\(lt\(t,10\),0\.5,/);
+  assert.ok(e.includes("lt(t,11)"));
+  assert.equal(Math.round(K.easeValue("inout", 0.5) * 100), 50);
+});
+
+test("camera filters: zoom/pan keyframes, rotation without black corners, shake and blur", () => {
+  const f = R.cameraFilters({ W: 1080, H: 1920, clip: { cam: [{ t: 0, zoom: 1, x: 0, y: 0, rotation: 0, ease: "inout" }, { t: 1, zoom: 1.3, x: 0.1, y: 0, rotation: 5, ease: "inout" }], shake: 0.5, motionBlur: true } });
+  assert.match(f[0], /^scale=\d+:\d+:flags=bicubic$/); // enlarge before rotate
+  assert.match(f[1], /^rotate=/);
+  assert.match(f[2], /eval=frame/);
+  assert.match(f[3], /^crop=1080:1920:x='clip\(/);
+  assert.equal(f[4], "tmix=frames=3:weights='1 2 1'");
+  assert.deepEqual(R.cameraFilters({ W: 1080, H: 1920, clip: {} }), []);
+});
+
+test("captions: chunking, word spreading and speech mix", () => {
+  const words = [{ w: "um", s: 0, e: 0.3 }, { w: "dois", s: 0.3, e: 0.6 }, { w: "tres", s: 0.6, e: 0.9 }, { w: "quatro", s: 2, e: 2.4 }];
+  const ch = O.captionChunks({ words, group: 2 });
+  assert.equal(ch.length, 3); // group size 2, then a pause starts a new chunk
+  assert.equal(ch[1].words[0].w, "tres");
+  const ass = O.buildAss({ width: 1080, height: 1920 }, [{ type: "caption", words, group: 3, mode: "pop", x: 0.5, y: 0.7, opacity: 1, font: "anton",
+    size: 0.05, color: "#ffffff", highlight: "#ffcc00", stroke: "#000000", strokeWidth: 0.05, shadow: true, uppercase: true, glowSize: 0.3, glowColor: "#ffcc00" }]);
+  assert.match(ass, /\{\\c&H0000CCFF&\\fscx125\\fscy125/);
+  assert.match(ass, /UM DOIS TRES/);
+  const sp = C.spreadWords("[música] Olá, tudo bem?", 1, 2);
+  assert.deepEqual(sp.map(w => w.w), ["Olá,", "tudo", "bem?"]);
+  assert.equal(sp[0].s, 1); assert.equal(sp[2].e, 2);
+  const project = { ...S.makeCutProject({}), clips: [{ mediaId: "a".repeat(32), in: 1, out: 3, speed: 2 }], tracks: [{ mediaId: "b".repeat(32), role: "voice", start: 0.5, in: 0, out: 1 }] };
+  const args = C.speechMixArgs(project, new Map([["a".repeat(32), { ...fakeMedia.video, ext: "mp4" }], ["b".repeat(32), { ...fakeMedia.audio, ext: "mp3" }]]), "/tmp/x.wav");
+  const g = args[args.indexOf("-filter_complex") + 1];
+  assert.match(g, /atempo=2/); assert.match(g, /adelay=delays=500/); assert.match(g, /amix=inputs=2/);
+});
+
 test("MCP catalog exposes cut tools with object schemas", () => {
-  assert.equal(M.CUT_MCP_TOOLS.length, 12);
+  assert.equal(M.CUT_MCP_TOOLS.length, 15);
   for (const t of M.CUT_MCP_TOOLS) assert.equal(t.inputSchema.type, "object");
   assert.ok(M.CUT_MCP_READ_TOOLS.has("cut_get_render"));
   assert.ok(!M.CUT_MCP_READ_TOOLS.has("cut_render"));
@@ -143,12 +185,14 @@ test("end to end: upload, edit via MCP, render on server", { skip: !hasFfmpeg &&
   assert.ok(a.thumbnail);
 
   const created = await M.executeCutMcp("cut_create_project", { title: "e2e", aspect_ratio: "9:16", fps: 30,
-    clips: [{ media_id: a.id, in: 0.2, out: 1.0, filter: "vivid" }, { media_id: b.id, in: 0, out: 1.0, speed: 2, transition: "dip-white", transition_duration: 0.1, adjust: { brightness: 0.1, contrast: 1.2, saturation: 0.5 } }, { media_id: d.id, out: 0.5 }, { media_id: a.id, in: 2, out: 2.6 }],
+    clips: [{ media_id: a.id, in: 0.2, out: 1.0, filter: "vivid" }, { media_id: b.id, in: 0, out: 1.0, speed: 2, transition: "dip-white", transition_duration: 0.1, adjust: { brightness: 0.1, contrast: 1.2, saturation: 0.5 } }, { media_id: d.id, out: 0.5, cam: [{ t: 0, zoom: 1 }, { t: 0.5, zoom: 1.4, rotation: 6 }] }, { media_id: a.id, in: 2, out: 2.6, shake: 0.4, motion_blur: true }],
     tracks: [{ media_id: c.id, role: "sfx", start: 0.8 }, { media_id: a.id, role: "music", start: 0, volume: 0.3, fade_out: 0.5 }],
     overlays: [{ type: "text", text: "Título", start: 0, end: 1.5, font: "anton", size: 0.07, anim_in: "pop", anim_out: "fade" },
       { type: "text", text: "passo 1", start: 1, end: 2.2, box: true, box_color: "#F5B83D", anim_in: "typewriter", anim_out: "slide-up" },
-      { type: "image", media_id: d.id, start: 0.5, end: 2, x: 0.8, y: 0.3, width: 0.2, anim_in: "pop", anim_out: "slide-right" }] });
-  assert.equal(created.project.overlays.length, 3);
+      { type: "image", media_id: d.id, start: 0.5, end: 2, x: 0.8, y: 0.3, width: 0.2, kf: [{ t: 0, scale: 0.5 }, { t: 1, scale: 1.5, rotation: 90, x: 0.2 }] },
+      { type: "caption", words: [{ w: "olá", s: 0.1, e: 0.4 }, { w: "mundo", s: 0.4, e: 0.9 }], mode: "karaoke", glow_size: 0.4 },
+      { type: "text", text: "kf", start: 0, end: 2, glow_size: 0.5, kf: [{ t: 0, x: 0.2, rotation: -20 }, { t: 2, x: 0.8, rotation: 20, scale: 1.5 }] }] });
+  assert.equal(created.project.overlays.length, 5);
   const pid = created.project.projectId;
   assert.equal(created.project.durationSeconds, 2.4);
   const rendered = await M.executeCutMcp("cut_render", { project_id: pid, confirm_render: true });

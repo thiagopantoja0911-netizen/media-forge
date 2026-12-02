@@ -39,11 +39,8 @@ test("editing style actively changes per-shot directions but preserves brief and
   assert.notDeepEqual(raw.storyboard.map(s=>s.visualTreatment),plan.storyboard.map(s=>s.visualTreatment));
 });
 
-test("catalog and optional style selector are exposed to MCP without changing required brief fields",()=>{
-  const catalog=VIDEOS_SECRETS_TOOLS.find(t=>t.name==="list_editing_styles");
+test("optional style selector is exposed to MCP without changing required brief fields",()=>{
   const planner=VIDEOS_SECRETS_TOOLS.find(t=>t.name==="plan_video_from_brief");
-  assert.ok(catalog);
-  assert.deepEqual(catalog.inputSchema,{type:"object",additionalProperties:false});
   assert.deepEqual(planner.inputSchema.required,["brand","idea"]);
   assert.ok(planner.inputSchema.properties.editing_style.enum.includes(id));
 });

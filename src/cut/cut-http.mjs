@@ -13,6 +13,8 @@ import {
 import { requestRender, cancelRender, publicRender, recoverRenders, verifyRenderSignature, signedRenderUrl } from "./cut-render.mjs";
 import { ffmpegAvailable, mediaBinaries } from "./cut-media-tools.mjs";
 import { ensureSfxLibrary } from "./cut-sfx.mjs";
+import { startCaptionJob, getCaptionJob, captionEngineStatus } from "./cut-captions.mjs";
+import { detectBeats } from "./cut-beats.mjs";
 
 const SECURITY = { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" };
 const STATIC = new Map([
@@ -158,7 +160,7 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
 
     if (p[0] === "status" && m === "GET") return json(response, 200, { ok: true, renderer: cutHealth(), limits: LIMITS, formats: FORMATS,
       fonts: Object.entries(FONTS).map(([id, f]) => ({ id, ...f, url: "/cortes/fonts/" + f.file })),
-      filters: [...FILTERS], transitions: [...TRANSITIONS], animations: [...ANIMS] }), true;
+      filters: [...FILTERS], transitions: [...TRANSITIONS], animations: [...ANIMS], captions: captionEngineStatus() }), true;
 
     // uploads
     if (p[0] === "uploads" && p.length === 1 && m === "POST") {
@@ -189,6 +191,12 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
         const rec = await getMedia(p[1]);
         return await streamFile(request, response, mediaFilePath(rec), MIME[rec.ext] || "application/octet-stream"), true;
       }
+      if (p.length === 3 && p[2] === "beats" && m === "GET") {
+        const rec = await getMedia(p[1]);
+        if (!rec.hasAudio) throw httpError(422, "Essa mídia não tem som.", "NO_AUDIO");
+        const r = await detectBeats(mediaFilePath(rec));
+        return json(response, 200, { ok: true, bpm: r.bpm, confidence: r.confidence, beatTimes: r.beatTimes, interval: r.beatIntervalSeconds }), true;
+      }
       if (p.length === 3 && p[2] === "thumb" && ["GET", "HEAD"].includes(m)) {
         const rec = await getMedia(p[1]);
         return await streamFile(request, response, mediaThumbPath(rec), "image/png"), true;
@@ -211,8 +219,14 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
       }
       if (p.length === 2 && m === "DELETE") return json(response, 200, await deleteProject(p[1])), true;
       if (p.length === 3 && p[2] === "render" && m === "POST") return json(response, 202, { ok: true, render: renderView(await requestRender(p[1], { requestedBy: "editor" })) }), true;
+      if (p.length === 3 && p[2] === "captions" && m === "POST") {
+        const j = await startCaptionJob(p[1]);
+        return json(response, 202, { ok: true, job: { id: j.id, status: j.status, stage: j.stage, progress: j.progress } }), true;
+      }
       if (p.length === 3 && p[2] === "renders" && m === "GET") return json(response, 200, { ok: true, renders: (await listRenders({ projectId: p[1], limit: 20 })).map(renderView) }), true;
     }
+
+    if (p[0] === "jobs" && ID.test(p[1] || "") && p.length === 2 && m === "GET") return json(response, 200, { ok: true, job: getCaptionJob(p[1]) }), true;
 
     // renders
     if (p[0] === "renders" && p.length === 1 && m === "GET") return json(response, 200, { ok: true, renders: (await listRenders({ limit: 30 })).map(renderView) }), true;

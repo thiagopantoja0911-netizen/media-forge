@@ -104,19 +104,14 @@ test("OAuth-protected MCP discovers tools in both 2026 stateless and legacy prot
     assert.equal(modernList.data.result.cacheScope, "private");
     assert.equal(modernList.data.result.ttlMs, 0);
     assert.deepEqual(modernList.data.result.tools.map(tool => tool.name), [
-      "create_editor_homologation_project", "create_editor_project", "render_editor_project",
-      "upload_editor_asset", "apply_editor_style_preset", "get_editor_style_dna",
-      "list_editor_style_presets", "sync_editor_beats", "get_editor_project",
-      "review_editor_preview", "edit_editor_project", "edit_editor_timeline", "upload_editor_layer_asset", "list_editing_styles", "edit_motion_plan",
-      "plan_video_from_brief", "get_cinematic_production_policy", "create_video", "create_motion_video", "create_cinematic_3d",
-      "renderer_status", "list_videos", "get_video",
+      "plan_video_from_brief",
       "frame_lab_capabilities", "frame_lab_create_project", "frame_lab_list_projects",
       "frame_lab_start_upload", "frame_lab_upload_chunk", "frame_lab_upload_status",
       "frame_lab_finish_upload", "frame_lab_analyze", "frame_lab_status",
-      "frame_lab_report", "frame_lab_render", "frame_lab_compare",
+      "frame_lab_report", "frame_lab_compare",
       "cut_status", "cut_list_media", "cut_upload_start", "cut_upload_chunk", "cut_upload_finish",
       "cut_list_projects", "cut_create_project", "cut_get_project", "cut_update_project",
-      "cut_render", "cut_get_render", "cut_list_renders"
+      "cut_render", "cut_get_render", "cut_auto_captions", "cut_get_captions_job", "cut_detect_beats", "cut_list_renders"
     ]);
     for (const tool of modernList.data.result.tools) {
       assert.equal(tool.inputSchema.type, "object");
@@ -131,21 +126,13 @@ test("OAuth-protected MCP discovers tools in both 2026 stateless and legacy prot
     assert.equal(storyboard.storyboard.length,5);
     assert.equal(storyboard.status,"storyboard-only-not-rendered");
 
-    const policyQuery=await call("tools/call", MODERN, {
-      params:{name:"get_cinematic_production_policy",arguments:{}}
-    });
-    assert.equal(policyQuery.status,200,JSON.stringify(policyQuery.data));
-    const policy=JSON.parse(policyQuery.data.result.content[0].text);
-    assert.equal(policy.policy.controls.length,40);
-    assert.equal(policy.version,"cinematic-v2");
-
     const modernCall = await call("tools/call", MODERN, {
-      params: { name: "renderer_status", arguments: {} }
+      params: { name: "cut_status", arguments: {} }
     });
     assert.equal(modernCall.status, 200, JSON.stringify(modernCall.data));
     assert.equal(modernCall.data.result.resultType, "complete");
     assert.equal(modernCall.data.result.content[0].type, "text");
-    assert.equal(typeof JSON.parse(modernCall.data.result.content[0].text).online, "boolean");
+    assert.equal(typeof JSON.parse(modernCall.data.result.content[0].text).renderer.online, "boolean");
 
     const frameLabCapabilities=await call("tools/call",MODERN,{
       params:{name:"frame_lab_capabilities",arguments:{}}
@@ -172,27 +159,8 @@ test("OAuth-protected MCP discovers tools in both 2026 stateless and legacy prot
     assert.equal(frameUpload.status,200);
     assert.match(JSON.parse(frameUpload.data.result.content[0].text).upload_id,/^[a-f0-9]{32}$/);
 
-    // Premium Motion is the safe default for new promotional videos.
-    // A silent HTML stub must be blocked before it reaches the Windows worker.
-    const incompletePromo = await call("tools/call", MODERN, {
-      params: { name: "create_video", arguments: {
-        title: "Rejected premium study", prompt: "Test that the quality gate blocks regressions",
-        duration_seconds: 16, aspect_ratio: "16:9",
-        project_files: [{ path: "index.html", content: "<!doctype html><html><body>Static</body></html>" }]
-      } }
-    });
-    assert.equal(incompletePromo.status, 422);
-    assert.match(incompletePromo.data.error.message, /Premium Motion/);
-
-    // The only escape hatch for silent experiments is an explicit study profile.
-    const explicitStudy = await call("tools/call", MODERN, {
-      params: { name: "create_video", arguments: {
-        title: "Intentional silent experiment", prompt: "Study with no music, no production claim",
-        duration_seconds: 16, aspect_ratio: "16:9", production_profile: "study", study_purpose:"intentionally-silent-study",
-        project_files: [{ path: "index.html", content: "<!doctype html><html><body>Static</body></html>" }]
-      } }
-    });
-    assert.equal(explicitStudy.status, 200, JSON.stringify(explicitStudy.data));
+    const retired = await call("tools/call", MODERN, { params: { name: "create_video", arguments: {} } });
+    assert.equal(retired.status, 400); // worker-only tools were removed
 
     const legacyInit = await call("initialize", LEGACY, {
       params: {

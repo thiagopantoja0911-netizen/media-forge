@@ -9,6 +9,7 @@ import { mkdir, rm, writeFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { runFfmpeg, probeMedia, ffmpegAvailable } from "./cut-media-tools.mjs";
 import { buildAss, imageOverlayGraph, FONTS_DIR } from "./cut-overlays.mjs";
+import { resolveStates, piecewiseExpr } from "./cut-keyframes.mjs";
 import {
   getMedia, getProject, mediaFilePath, newId, saveRender, getRender, listRenders,
   renderFilePath, rendersDir, httpError, projectDuration, ID
@@ -61,6 +62,39 @@ export function lookFilters({ clip, next, seconds }) {
   return f;
 }
 
+// Virtual camera on a clip: zoom/pan/rotation keyframes, handheld shake and
+// motion blur. Runs after the clip is fitted to W×H.
+export function cameraFilters({ clip, W, H }) {
+  const f = [];
+  const cam = Array.isArray(clip.cam) && clip.cam.length ? resolveStates({ x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
+    clip.cam.map(k => ({ t: k.t, ease: k.ease, x: k.x, y: k.y, scale: k.zoom, rotation: k.rotation }))) : null;
+  const shake = clip.shake || 0;
+  if (cam || shake) {
+    const rotates = cam && cam.some(s => s.rotation !== 0);
+    // Rotating exposes corners: grow the zoom by cos|a| + sin|a|·max(W/H, H/W).
+    const ratio = fmt(Math.max(W / H, H / W));
+    const rot = rotates ? "(" + piecewiseExpr(cam, "rotation") + ")*PI/180" : null;
+    const comp = rot ? "*(abs(cos(" + rot + "))+abs(sin(" + rot + "))*" + ratio + ")" : "";
+    const z = "((" + (cam ? piecewiseExpr(cam, "scale") : "1") + ")" + comp + (shake ? "+" + fmt(shake * 0.06) : "") + ")";
+    let base = 1;
+    if (rotates) {
+      // rotate needs a fixed-size input: enlarge once, rotate, then zoom relative to that.
+      const maxR = Math.max(...cam.map(s => Math.abs(s.rotation))) * Math.PI / 180;
+      base = Math.cos(maxR) + Math.sin(maxR) * Math.max(W / H, H / W);
+      f.push("scale=" + (Math.ceil(W * base / 2) * 2) + ":" + (Math.ceil(H * base / 2) * 2) + ":flags=bicubic");
+      f.push("rotate=a='" + rot + "':c=black");
+    }
+    f.push("scale=w='trunc(" + W + "*" + z + "/2)*2':h='trunc(" + H + "*" + z + "/2)*2':eval=frame:flags=bicubic");
+    const px = cam ? "(" + piecewiseExpr(cam, "x") + ")*" + W : "0";
+    const py = cam ? "(" + piecewiseExpr(cam, "y") + ")*" + H : "0";
+    const sx = shake ? "+" + fmt(shake * 0.022 * W) + "*(sin(t*21)+0.6*sin(t*37+1.3))" : "";
+    const sy = shake ? "+" + fmt(shake * 0.022 * H * 0.56) + "*(sin(t*19+0.7)+0.6*sin(t*33))" : "";
+    f.push("crop=" + W + ":" + H + ":x='clip((iw-" + W + ")/2+" + px + sx + ",0,iw-" + W + ")':y='clip((ih-" + H + ")/2+" + py + sy + ",0,ih-" + H + ")'");
+  }
+  if (clip.motionBlur) f.push("tmix=frames=3:weights='1 2 1'");
+  return f;
+}
+
 // Pure: ffmpeg args for one clip segment. Exported for tests.
 export function segmentArgs({ clip, media, project, output, next }) {
   const fps = project.fps, W = project.width, H = project.height;
@@ -82,7 +116,7 @@ export function segmentArgs({ clip, media, project, output, next }) {
     ? "scale=" + W + ":" + H + ":force_original_aspect_ratio=decrease:flags=bicubic,pad=" + W + ":" + H + ":(ow-iw)/2:(oh-ih)/2:color=black"
     : "scale=" + W + ":" + H + ":force_original_aspect_ratio=increase:flags=bicubic,crop=" + W + ":" + H;
   const v = ["[0:v]setpts=(PTS-STARTPTS)/" + fmt(speed), fit, "fps=" + fps, "setsar=1", "format=yuv420p",
-    "trim=end_frame=" + frames, "setpts=PTS-STARTPTS", ...lookFilters({ clip, next, seconds })].join(",") + "[v]";
+    "trim=end_frame=" + frames, "setpts=PTS-STARTPTS", ...cameraFilters({ clip, W, H }), "format=yuv420p", ...lookFilters({ clip, next, seconds })].join(",") + "[v]";
   const aSrc = useClipAudio ? "[0:a]" : "[1:a]";
   const a = [aSrc + "asetpts=PTS-STARTPTS",
     ...(useClipAudio ? atempoChain(speed) : []),
@@ -242,7 +276,7 @@ async function processRender(id) {
     const images = [];
     for (const o of overlays) if (o.type === "image") images.push({ o, media: await getMedia(o.mediaId) });
     let assPath = null;
-    if (overlays.some(o => o.type === "text")) {
+    if (overlays.some(o => o.type === "text" || o.type === "caption")) {
       assPath = join(work, "text.ass");
       await writeFile(assPath, buildAss(project, overlays));
     }
