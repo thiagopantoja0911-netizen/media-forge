@@ -159,6 +159,11 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-bottom-width:2p
 .layers{position:absolute;inset:0;pointer-events:none;overflow:hidden}
 .layer{position:absolute;transform-origin:center;pointer-events:auto;cursor:move;user-select:none;white-space:pre;line-height:1}
 .layer.sel{outline:1px dashed var(--accent);outline-offset:4px}
+.layer .handle{display:none;position:absolute;right:-12px;bottom:-12px;width:16px;height:16px;background:var(--accent);border:2px solid #000;border-radius:4px;cursor:nwse-resize;touch-action:none}
+.layer.sel .handle{display:block}
+.guide{position:absolute;pointer-events:none;background:var(--accent);opacity:.8;display:none;z-index:99}
+.guide.v{top:0;bottom:0;width:1px;left:50%}
+.guide.h{left:0;right:0;height:1px;top:50%}
 .layer.text{paint-order:stroke fill}
 .layer.text.box span{-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .layer img{display:block;width:100%;height:auto;pointer-events:none}

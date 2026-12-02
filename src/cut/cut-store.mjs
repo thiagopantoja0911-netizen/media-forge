@@ -29,7 +29,8 @@ export const FONTS = Object.freeze({
   poppins: { file: "Poppins-Bold.ttf", family: "Poppins", label: "Poppins Bold", k: 1.762, weight: 700 },
   poppinsblack: { file: "Poppins-Black.ttf", family: "Poppins Black", label: "Poppins Black", k: 1.762, weight: 900 },
   archivo: { file: "ArchivoBlack-Regular.ttf", family: "Archivo Black", label: "Archivo Black", k: 1.347, weight: 400 },
-  pacifico: { file: "Pacifico-Regular.ttf", family: "Pacifico", label: "Pacifico (manuscrita)", k: 1.935, weight: 400 }
+  pacifico: { file: "Pacifico-Regular.ttf", family: "Pacifico", label: "Pacifico (manuscrita)", k: 1.935, weight: 400 },
+  dmserif: { file: "DMSerifDisplay-Regular.ttf", family: "DM Serif Display", label: "DM Serif (elegante)", k: 1.371, weight: 400 }
 });
 export const ANIMS = new Set(["none", "fade", "slide-up", "slide-down", "slide-left", "slide-right", "pop", "typewriter"]);
 export const FILTERS = new Set(["none", "vivid", "warm", "cool", "bw", "vintage", "cinema", "fade"]);

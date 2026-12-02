@@ -101,6 +101,14 @@ test("overlays: text sanitized, image must be an image, fonts sized by libass bo
   assert.deepEqual(dip, [R.COLOR_FILTERS.bw, "fade=t=in:st=0:d=0.2:color=white", "fade=t=out:st=1.7:d=0.3:color=black"]);
 });
 
+test("text wraps inside 80% of the frame and the elegant font is calibrated", () => {
+  assert.ok(S.FONTS.dmserif && S.FONTS.dmserif.k > 1);
+  const ov = { type: "text", text: "Panqueca\nde banana", start: 0, end: 2, x: 0.5, y: 0.5, font: "dmserif", size: 0.04, color: "#ffffff", stroke: "#000000", strokeWidth: 0, shadow: true, box: false, boxColor: "#000000", uppercase: false, align: "center", glowSize: 0, glowColor: "#ffffff", opacity: 1, animIn: "none", animOut: "none" };
+  const ass = O.buildAss({ width: 1080, height: 1920, fps: 30 }, [ov]);
+  assert.match(ass, /Dialogue: \d+,[^,]+,[^,]+,Txt,,108,108,0,,/);
+  assert.match(ass, /DM Serif Display/); assert.match(ass, /Panqueca\\Nde banana/);
+});
+
 test("keyframes: inheritance, easing and ffmpeg expressions", () => {
   const st = K.resolveStates({ x: 0.5, y: 0.5, scale: 1, rotation: 0, opacity: 1 }, [{ t: 1, x: 0.2, ease: "linear" }, { t: 2, scale: 2, ease: "linear" }]);
   assert.equal(st.length, 3);
