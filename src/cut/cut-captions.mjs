@@ -4,7 +4,7 @@
 // thread). Whisper gives no word times here, so each phrase's words are spread
 // across its VAD span by character weight: good enough for fast captions.
 import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, rename, rm, readFile } from "node:fs/promises";
+import { mkdir, rename, rm, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -61,36 +61,61 @@ function ensureModels(onStage) {
   return modelPromise;
 }
 
-// Pure: ffmpeg args mixing the timeline speech (clip audio in order + voice tracks) to 16 kHz mono.
-export function speechMixArgs(project, mediaById, output) {
-  const args = ["-y", "-v", "error"];
-  const chains = [], labels = [];
-  let n = 0;
+// Pure: one ffmpeg call per clip (shared hosting caps threads per account, so
+// never open many inputs at once). Each step writes 16 kHz mono PCM of the
+// exact clip length; steps are concatenated and voice tracks mixed after.
+export function speechSteps(project, mediaById, work) {
+  const steps = [], parts = [];
   let cursor = 0;
-  for (const c of project.clips) {
+  project.clips.forEach((c, i) => {
     const m = mediaById.get(c.mediaId);
     const speed = c.speed || 1;
     const len = (c.out - c.in) / speed;
+    const out = join(work, "sp-" + String(i).padStart(4, "0") + ".wav");
+    const samples = Math.max(1, Math.round(len * 16000));
     if (m?.kind === "video" && m.hasAudio && !project.clipAudio.muted) {
-      args.push("-threads", "1", "-ss", fmt(c.in), "-t", fmt(c.out - c.in), "-i", mediaFilePath(m));
       const tempo = [];
       let s = speed; while (s > 2) { tempo.push("atempo=2"); s /= 2; } while (s < 0.5) { tempo.push("atempo=0.5"); s /= 0.5; } if (Math.abs(s - 1) > 1e-6) tempo.push("atempo=" + fmt(s));
-      chains.push("[" + n + ":a]" + ["aresample=16000", "aformat=channel_layouts=mono", ...tempo, "adelay=delays=" + Math.round(cursor * 1000) + ":all=1"].join(",") + "[s" + n + "]");
-      labels.push("[s" + n + "]"); n++;
+      steps.push(["-y", "-v", "error", "-threads", "1", "-ss", fmt(c.in), "-t", fmt(c.out - c.in + 0.05), "-i", mediaFilePath(m),
+        "-vn", "-af", ["aresample=16000", "aformat=channel_layouts=mono", ...tempo, "apad", "atrim=end_sample=" + samples].join(","), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", out]);
+    } else {
+      steps.push(["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-af", "atrim=end_sample=" + samples, "-c:a", "pcm_s16le", out]);
     }
+    parts.push(out);
     cursor += len;
+  });
+  const voices = project.tracks.filter(t => t.role === "voice" && mediaById.get(t.mediaId));
+  return { steps, parts, voices, duration: cursor };
+}
+
+async function buildSpeechWav(project, mediaById, work) {
+  const { steps, parts, voices, duration } = speechSteps(project, mediaById, work);
+  for (const args of steps) await runFfmpeg(args, { timeoutMs: 5 * 60_000 });
+  let current = join(work, "speech-0.wav");
+  if (parts.length) {
+    const list = join(work, "sp-list.txt");
+    await writeFile(list, parts.map(p => "file '" + p.replace(/'/g, "'\\''") + "'").join("\n") + "\n");
+    await runFfmpeg(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", current], { timeoutMs: 5 * 60_000 });
+  } else {
+    await runFfmpeg(["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", fmt(Math.max(0.1, ...voices.map(v => v.start + v.out - v.in))), "-c:a", "pcm_s16le", current]);
   }
-  for (const t of project.tracks.filter(t => t.role === "voice")) {
-    const m = mediaById.get(t.mediaId);
-    if (!m) continue;
-    args.push("-threads", "1", "-ss", fmt(t.in), "-t", fmt(t.out - t.in), "-i", mediaFilePath(m));
-    chains.push("[" + n + ":a]aresample=16000,aformat=channel_layouts=mono,adelay=delays=" + Math.round(t.start * 1000) + ":all=1[s" + n + "]");
-    labels.push("[s" + n + "]"); n++;
+  // voice tracks, a few at a time
+  for (let k = 0; k < voices.length; k += 4) {
+    const batch = voices.slice(k, k + 4);
+    const args = ["-y", "-v", "error", "-threads", "1", "-i", current];
+    const chains = [], labels = ["[0:a]"];
+    batch.forEach((t, i) => {
+      args.push("-threads", "1", "-ss", fmt(t.in), "-t", fmt(t.out - t.in), "-i", mediaFilePath(mediaById.get(t.mediaId)));
+      chains.push("[" + (i + 1) + ":a]aresample=16000,aformat=channel_layouts=mono,adelay=delays=" + Math.round(t.start * 1000) + ":all=1[v" + i + "]");
+      labels.push("[v" + i + "]");
+    });
+    chains.push(labels.join("") + "amix=inputs=" + labels.length + ":duration=" + (parts.length ? "first" : "longest") + ":normalize=0[out]");
+    const next = join(work, "speech-" + (k + 1) + ".wav");
+    args.push("-filter_complex", chains.join(";"), "-map", "[out]", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", next);
+    await runFfmpeg(args, { timeoutMs: 5 * 60_000 });
+    current = next;
   }
-  if (!labels.length) return null;
-  chains.push(labels.join("") + (labels.length > 1 ? "amix=inputs=" + labels.length + ":duration=longest:normalize=0," : "") + "atrim=end=" + fmt(cursor) + "[out]");
-  args.push("-filter_complex", chains.join(";"), "-map", "[out]", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", output);
-  return args;
+  return { wav: current, duration };
 }
 
 // Spreads a phrase's words over [start, end] by character weight.
@@ -135,10 +160,7 @@ async function runCaptionJob(job, project, language) {
     job.stage = "Extraindo o áudio"; job.progress = 15;
     const mediaById = new Map();
     for (const id of new Set([...project.clips.map(c => c.mediaId), ...project.tracks.map(t => t.mediaId)])) mediaById.set(id, await getMedia(id));
-    const wav = join(work, "speech.wav");
-    const args = speechMixArgs(project, mediaById, wav);
-    if (!args) throw httpError(422, "Os clipes não têm som para transcrever.", "NO_SPEECH_SOURCE");
-    await runFfmpeg(args, { timeoutMs: 10 * 60_000 });
+    const { wav } = await buildSpeechWav(project, mediaById, work);
     const pcmBuf = await readFile(wav);
     const pcm = new Float32Array(Math.floor((pcmBuf.length - 44) / 2));
     for (let i = 0; i < pcm.length; i++) pcm[i] = pcmBuf.readInt16LE(44 + i * 2) / 32768;
