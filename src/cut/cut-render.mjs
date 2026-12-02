@@ -132,14 +132,16 @@ export function segmentArgs({ clip, media, project, output, next }) {
 }
 
 // Pure: ffmpeg args for the final mix. tracks carry their media records.
-export function finalArgs({ joined, tracks, project, duration, output, images = [], assPath = null }) {
-  const args = ["-y", "-v", "error", ...IN, "-i", joined];
-  const chains = [];
-  const labels = ["[0:a]"];
+// Shared hosting caps threads per account and ffmpeg 7 spends threads per
+// input, so one ffmpeg call never opens more than CUT_MAX_INPUTS files; extra
+// audio tracks and image layers are applied in earlier passes.
+export const maxInputs = () => Math.max(3, Math.min(16, Number(process.env.CUT_MAX_INPUTS || 6)));
+
+function trackInputs(args, chains, labels, tracks, firstIndex) {
   tracks.forEach((t, i) => {
     const len = t.out - t.in;
     args.push(...IN, "-ss", fmt(t.in), "-t", fmt(len + 0.05), "-i", mediaFilePath(t.media));
-    const f = ["[" + (i + 1) + ":a]asetpts=PTS-STARTPTS", "aresample=" + SAMPLE_RATE,
+    const f = ["[" + (firstIndex + i) + ":a]asetpts=PTS-STARTPTS", "aresample=" + SAMPLE_RATE,
       "aformat=sample_fmts=fltp:channel_layouts=stereo", "atrim=duration=" + fmt(len)];
     if (t.fadeIn > 0) f.push("afade=t=in:st=0:d=" + fmt(Math.min(t.fadeIn, len)));
     if (t.fadeOut > 0) f.push("afade=t=out:st=" + fmt(Math.max(0, len - t.fadeOut)) + ":d=" + fmt(Math.min(t.fadeOut, len)));
@@ -149,6 +151,48 @@ export function finalArgs({ joined, tracks, project, duration, output, images = 
     chains.push(f.join(",") + "[t" + i + "]");
     labels.push("[t" + i + "]");
   });
+}
+
+// Intermediate pass: mixes some tracks into the input's audio (float PCM, no limiter), video copied.
+export function audioPassArgs({ input, tracks, duration, output }) {
+  const args = ["-y", "-v", "error", ...IN, "-i", input];
+  const chains = [], labels = ["[0:a]"];
+  trackInputs(args, chains, labels, tracks, 1);
+  chains.push(labels.join("") + "amix=inputs=" + labels.length + ":duration=first:dropout_transition=0:normalize=0,apad,atrim=end_sample=" + Math.round(duration * SAMPLE_RATE) + "[aout]");
+  args.push("-filter_complex", chains.join(";"), "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "pcm_f32le", "-threads", threads(), output);
+  return args;
+}
+
+// Intermediate pass: draws some image layers, audio copied, near-lossless video.
+export function imagePassArgs({ input, images, project, duration, output }) {
+  const args = ["-y", "-v", "error", ...IN, "-i", input];
+  const imgs = images.map((img, k) => {
+    args.push(...IN, "-loop", "1", "-framerate", String(project.fps), "-t", fmt(duration + 0.1), "-i", mediaFilePath(img.media));
+    return { o: img.o, inputIndex: 1 + k };
+  });
+  const g = imageOverlayGraph({ project, images: imgs, inLabel: "[0:v]" });
+  g.chains.push(g.out + "format=yuv420p,trim=end_frame=" + Math.round(duration * project.fps) + "[vout]");
+  args.push("-filter_complex", g.chains.join(";"), "-map", "[vout]", "-map", "0:a", "-c:v", "libx264", "-preset", preset(), "-crf", "14",
+    "-pix_fmt", "yuv420p", "-x264-params", "threads=" + threads() + ":lookahead-threads=1", "-r", String(project.fps), "-c:a", "copy", "-threads", threads(), output);
+  return args;
+}
+
+// Splits the work so that every ffmpeg call stays within maxInputs().
+export function planFinalPasses(tracks, images, limit = maxInputs()) {
+  const passes = [];
+  let t = [...tracks], im = [...images];
+  if (1 + t.length + im.length > limit) {
+    while (t.length) { passes.push({ kind: "audio", tracks: t.slice(0, limit - 1) }); t = t.slice(limit - 1); }
+    while (1 + im.length > limit) { passes.push({ kind: "images", images: im.slice(0, limit - 1) }); im = im.slice(limit - 1); }
+  }
+  return { passes, finalTracks: t, finalImages: im };
+}
+
+export function finalArgs({ joined, tracks, project, duration, output, images = [], assPath = null }) {
+  const args = ["-y", "-v", "error", ...IN, "-i", joined];
+  const chains = [];
+  const labels = ["[0:a]"];
+  trackInputs(args, chains, labels, tracks, 1);
   const samples = Math.round(duration * SAMPLE_RATE);
   const mix = tracks.length
     ? labels.join("") + "amix=inputs=" + labels.length + ":duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=disabled,"
@@ -282,7 +326,17 @@ async function processRender(id) {
     }
     await progress(90, overlays.length ? "Aplicando " + overlays.length + " camada(s) e áudio" : tracks.length ? "Mixando " + tracks.length + " faixa(s) de áudio" : "Finalizando áudio", true);
     const tmpOut = join(work, "final.mp4");
-    await runFfmpeg(finalArgs({ joined, tracks, project, duration: exactDuration, output: tmpOut, images, assPath }),
+    const plan = planFinalPasses(tracks, images);
+    let current = joined;
+    for (const [k, pass] of plan.passes.entries()) {
+      const out = join(work, "pass-" + k + ".mkv");
+      await progress(90 + k, pass.kind === "audio" ? "Mixando áudio (" + (k + 1) + "/" + plan.passes.length + ")" : "Aplicando imagens (" + (k + 1) + "/" + plan.passes.length + ")", true);
+      await runFfmpeg(pass.kind === "audio"
+        ? audioPassArgs({ input: current, tracks: pass.tracks, duration: exactDuration, output: out })
+        : imagePassArgs({ input: current, images: pass.images, project, duration: exactDuration, output: out }), { signal: controller.signal });
+      current = out;
+    }
+    await runFfmpeg(finalArgs({ joined: current, tracks: plan.finalTracks, project, duration: exactDuration, output: tmpOut, images: plan.finalImages, assPath }),
       { signal: controller.signal, onTime: t => { progress(90 + Math.min(1, t / exactDuration) * 8, null); } });
     const info = await probeMedia(tmpOut);
     if (!info.hasVideo || !info.hasAudio) throw Object.assign(new Error("Arquivo final sem vídeo ou sem áudio."), { code: "QA_FAILED" });

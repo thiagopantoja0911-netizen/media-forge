@@ -135,10 +135,24 @@ test("captions: chunking, word spreading and speech mix", () => {
   const sp = C.spreadWords("[música] Olá, tudo bem?", 1, 2);
   assert.deepEqual(sp.map(w => w.w), ["Olá,", "tudo", "bem?"]);
   assert.equal(sp[0].s, 1); assert.equal(sp[2].e, 2);
-  const project = { ...S.makeCutProject({}), clips: [{ mediaId: "a".repeat(32), in: 1, out: 3, speed: 2 }], tracks: [{ mediaId: "b".repeat(32), role: "voice", start: 0.5, in: 0, out: 1 }] };
-  const args = C.speechMixArgs(project, new Map([["a".repeat(32), { ...fakeMedia.video, ext: "mp4" }], ["b".repeat(32), { ...fakeMedia.audio, ext: "mp3" }]]), "/tmp/x.wav");
-  const g = args[args.indexOf("-filter_complex") + 1];
-  assert.match(g, /atempo=2/); assert.match(g, /adelay=delays=500/); assert.match(g, /amix=inputs=2/);
+  const project = { ...S.makeCutProject({}), clips: [{ mediaId: "a".repeat(32), in: 1, out: 3, speed: 2 }, { mediaId: "b".repeat(32), in: 0, out: 1 }], tracks: [{ mediaId: "b".repeat(32), role: "voice", start: 0.5, in: 0, out: 1 }] };
+  const plan = C.speechSteps(project, new Map([["a".repeat(32), { ...fakeMedia.video, ext: "mp4" }], ["b".repeat(32), { ...fakeMedia.audio, ext: "mp3" }]]), "/tmp/w");
+  assert.equal(plan.steps.length, 2); // one ffmpeg per clip, one input each
+  for (const st of plan.steps) assert.equal(st.filter(x => x === "-i").length, 1);
+  assert.match(plan.steps[0].join(" "), /atempo=2/);
+  assert.match(plan.steps[1].join(" "), /anullsrc/); // audio media can't be a video clip: silence
+  assert.equal(plan.voices.length, 1);
+  assert.equal(plan.duration, 2);
+});
+
+test("final render passes keep every ffmpeg call under the input budget", () => {
+  const tracks = Array.from({ length: 9 }, (_, i) => ({ i })), images = Array.from({ length: 7 }, (_, i) => ({ i }));
+  const plan = R.planFinalPasses(tracks, images, 6);
+  for (const p of plan.passes) assert.ok(1 + (p.tracks?.length || 0) + (p.images?.length || 0) <= 6);
+  assert.ok(1 + plan.finalTracks.length + plan.finalImages.length <= 6);
+  assert.equal(plan.passes.filter(p => p.kind === "audio").reduce((n, p) => n + p.tracks.length, 0) + plan.finalTracks.length, 9);
+  assert.equal(plan.passes.filter(p => p.kind === "images").reduce((n, p) => n + p.images.length, 0) + plan.finalImages.length, 7);
+  assert.deepEqual(R.planFinalPasses([1, 2], [3], 6).passes, []);
 });
 
 test("MCP catalog exposes cut tools with object schemas", () => {
