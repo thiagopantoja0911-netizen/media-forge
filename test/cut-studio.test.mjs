@@ -25,9 +25,9 @@ function synth(path, args) {
   const r = spawnSync(ffmpeg(), ["-v", "error", "-y", ...args, path]);
   assert.equal(r.status, 0, String(r.stderr));
 }
-async function upload(path, name) {
+async function upload(path, name, projectId) {
   const bytes = await readFile(path);
-  const s = await S.startUpload({ filename: name, totalBytes: bytes.length });
+  const s = await S.startUpload({ filename: name, totalBytes: bytes.length, projectId });
   for (let o = 0; o < bytes.length; o += 100_000) await S.appendUploadChunk(s.uploadId, o, bytes.subarray(o, o + 100_000));
   return S.finishUpload(s.uploadId);
 }
@@ -185,6 +185,25 @@ test("uploads reject out-of-order chunks and unsupported formats", async () => {
   const s = await S.startUpload({ filename: "a.mp3", totalBytes: 100 });
   await assert.rejects(S.appendUploadChunk(s.uploadId, 50, Buffer.alloc(10)), e => e.code === "OFFSET_MISMATCH" && e.expectedOffset === 0);
   await S.discardUpload(s.uploadId);
+});
+
+test("media belongs to its project; deleting a project removes its media", { skip: !hasFfmpeg && "ffmpeg indisponível", timeout: 60_000 }, async () => {
+  const f = join(root, "own.wav");
+  synth(f, ["-f", "lavfi", "-i", "sine=f=900:d=0.4"]);
+  const p1 = await S.createProject({ title: "P1" }), p2 = await S.createProject({ title: "P2" });
+  await assert.rejects(S.startUpload({ filename: "a.wav", totalBytes: 100, projectId: "f".repeat(32) }), e => e.status === 404);
+  const m1 = await upload(f, "own1.wav", p1.id), m2 = await upload(f, "own2.wav", p2.id), legacy = await upload(f, "old.wav");
+  assert.equal(m1.projectId, p1.id);
+  const ids = async pid => (await S.listMedia({ projectId: pid })).map(m => m.id);
+  assert.ok((await ids(p1.id)).includes(m1.id)); assert.ok(!(await ids(p1.id)).includes(m2.id)); assert.ok(!(await ids(p1.id)).includes(legacy.id));
+  assert.ok((await ids("none")).includes(legacy.id));
+  await S.updateProject(p2.id, { tracks: [{ mediaId: legacy.id, role: "sfx", start: 0, in: 0, out: 0.3 }] }, undefined);
+  assert.ok((await S.assignLegacyMedia()) >= 1);
+  assert.equal((await S.getMedia(legacy.id)).projectId, p2.id);
+  const r = await S.deleteProject(p1.id);
+  assert.equal(r.removedMedia, 1);
+  await assert.rejects(S.getMedia(m1.id), e => e.status === 404);
+  assert.ok(await S.getMedia(m2.id));
 });
 
 test("end to end: upload, edit via MCP, render on server", { skip: !hasFfmpeg && "ffmpeg indisponível" , timeout: 120_000 }, async () => {

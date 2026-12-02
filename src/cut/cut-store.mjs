@@ -90,8 +90,9 @@ function kindOfExtension(ext) {
 
 /* ---------------- uploads (chunked, sequential) ---------------- */
 
-export async function startUpload({ filename, totalBytes, sha256 }) {
+export async function startUpload({ filename, totalBytes, sha256, projectId }) {
   await ensureDirs();
+  if (projectId) await getProject(assertId(projectId, "projeto"));
   const name = cleanName(filename);
   const ext = extensionOf(name);
   const kind = kindOfExtension(ext);
@@ -102,7 +103,7 @@ export async function startUpload({ filename, totalBytes, sha256 }) {
   if (sha256 !== undefined && sha256 !== null && !/^[a-f0-9]{64}$/.test(String(sha256)))
     throw httpError(422, "sha256 inválido.", "INVALID_SHA256");
   const id = newId();
-  const session = { id, name, ext, kind, totalBytes: size, received: 0, sha256: sha256 || null, createdAt: new Date().toISOString() };
+  const session = { id, name, ext, kind, totalBytes: size, received: 0, sha256: sha256 || null, projectId: projectId || null, createdAt: new Date().toISOString() };
   await writeFile(join(uploadsDir(), id + ".part"), Buffer.alloc(0), { mode: 0o600 });
   await writeJsonAtomic(join(uploadsDir(), id + ".json"), session);
   return { uploadId: id, chunkBytes: Math.min(4 * 1024 * 1024, LIMITS.chunkBytes), received: 0, totalBytes: size };
@@ -175,7 +176,7 @@ export async function finishUpload(uploadId) {
     duration: kind === "image" ? null : round3(info.duration),
     width: info.width ?? null, height: info.height ?? null, fps: info.fps ?? null,
     hasVideo: kind !== "audio" && info.hasVideo, hasAudio: kind !== "image" && info.hasAudio,
-    rotation: info.rotation ?? 0,
+    rotation: info.rotation ?? 0, projectId: session.projectId || null,
     createdAt: new Date().toISOString(), thumbnail: false
   };
   try { record.thumbnail = await makeThumbnail(file, join(mediaDir(), id + ".thumb.png"), record); }
@@ -229,13 +230,17 @@ export async function getMedia(id) {
 export function mediaFilePath(record) { return join(mediaDir(), record.id + "." + record.ext); }
 export function mediaThumbPath(record) { return join(mediaDir(), record.id + ".thumb.png"); }
 
-export async function listMedia({ kind } = {}) {
+// projectId given: the shared SFX library plus that project's own media.
+// projectId "none": media that belong to no project. Omitted: everything.
+export async function listMedia({ kind, projectId } = {}) {
   await ensureDirs();
   const out = [];
   for (const name of await readdir(mediaDir())) {
     if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
     const record = await readJson(join(mediaDir(), name));
-    if (record && (!kind || record.kind === kind)) out.push(record);
+    if (!record || (kind && record.kind !== kind)) continue;
+    if (projectId === "none" ? (record.library || record.projectId) : projectId ? !(record.library || record.projectId === projectId) : false) continue;
+    out.push(record);
   }
   return out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
@@ -499,10 +504,31 @@ export function updateProject(id, patch, expectedRevision) {
   return run;
 }
 
+// Deletes the project and the media that were uploaded to it (unless another project still uses them).
 export async function deleteProject(id) {
   await getProject(id);
   await rm(join(projectsDir(), id + ".json"), { force: true });
-  return { ok: true, id };
+  const others = new Set();
+  for (const p of await listProjects()) for (const m of mediaIdsOf(p)) others.add(m);
+  let removedMedia = 0;
+  for (const m of await listMedia({ projectId: id })) {
+    if (m.library || m.projectId !== id || others.has(m.id)) continue;
+    await rm(mediaFilePath(m), { force: true }); await rm(mediaThumbPath(m), { force: true });
+    await rm(join(mediaDir(), m.id + ".json"), { force: true }); removedMedia++;
+  }
+  return { ok: true, id, removedMedia };
+}
+
+// One-time on boot: media uploaded before projects owned their media go to the first project that uses them.
+export async function assignLegacyMedia() {
+  const projects = await listProjects();
+  let assigned = 0;
+  for (const m of await listMedia({ projectId: "none" })) {
+    const owner = projects.find(p => mediaIdsOf(p).has(m.id));
+    if (!owner) continue;
+    await writeJsonAtomic(join(mediaDir(), m.id + ".json"), { ...m, projectId: owner.id }); assigned++;
+  }
+  return assigned;
 }
 
 /* ---------------- render records ---------------- */

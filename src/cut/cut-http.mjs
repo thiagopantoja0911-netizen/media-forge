@@ -6,7 +6,7 @@ import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
 import {
   LIMITS, FORMATS, FONTS, FILTERS, TRANSITIONS, ANIMS, startUpload, appendUploadChunk, finishUpload, discardUpload, uploadStatus,
-  listMedia, getMedia, renameMedia, deleteMedia, mediaFilePath, mediaThumbPath,
+  listMedia, assignLegacyMedia, getMedia, renameMedia, deleteMedia, mediaFilePath, mediaThumbPath,
   listProjects, createProject, getProject, updateProject, deleteProject,
   getRender, listRenders, renderFilePath, deleteRender, fileStat, httpError, ID, cleanupStaleUploads
 } from "./cut-store.mjs";
@@ -32,7 +32,7 @@ let booted = false;
 export async function bootCutStudio() {
   if (booted) return;
   booted = true;
-  try { await cleanupStaleUploads(); await recoverRenders(); ensureSfxLibrary(); }
+  try { await cleanupStaleUploads(); await recoverRenders(); await assignLegacyMedia(); ensureSfxLibrary(); }
   catch (error) { console.error("[cut] boot recovery failed:", error?.message || error); }
 }
 
@@ -165,7 +165,7 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
     // uploads
     if (p[0] === "uploads" && p.length === 1 && m === "POST") {
       const body = await readJsonBody(request);
-      return json(response, 201, { ok: true, ...(await startUpload({ filename: body.filename, totalBytes: body.size, sha256: body.sha256 })) }), true;
+      return json(response, 201, { ok: true, ...(await startUpload({ filename: body.filename, totalBytes: body.size, sha256: body.sha256, projectId: body.projectId })) }), true;
     }
     if (p[0] === "uploads" && p.length === 2 && ID.test(p[1])) {
       if (m === "PUT") {
@@ -181,7 +181,7 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
     // media
     if (p[0] === "media" && p.length === 1 && m === "GET") {
       const kind = ["video", "audio", "image"].includes(url.searchParams.get("kind")) ? url.searchParams.get("kind") : undefined;
-      return json(response, 200, { ok: true, media: (await listMedia({ kind })).map(mediaView) }), true;
+      return json(response, 200, { ok: true, media: (await listMedia({ kind, projectId: ID.test(url.searchParams.get("projectId") || "") || url.searchParams.get("projectId") === "none" ? url.searchParams.get("projectId") : undefined })).map(mediaView) }), true;
     }
     if (p[0] === "media" && ID.test(p[1] || "")) {
       if (p.length === 2 && m === "GET") return json(response, 200, { ok: true, media: mediaView(await getMedia(p[1])) }), true;
