@@ -15,7 +15,32 @@ const clipSchema = {
     in: { type: "number", minimum: 0, description: "Início no arquivo de origem, em segundos." },
     out: { type: "number", minimum: 0, description: "Fim no arquivo de origem, em segundos. Para imagem, é a duração." },
     speed: { type: "number", minimum: 0.25, maximum: 4 },
-    volume: { type: "number", minimum: 0, maximum: 2, description: "Volume do som original deste clipe." }
+    volume: { type: "number", minimum: 0, maximum: 2, description: "Volume do som original deste clipe." },
+    filter: { type: "string", enum: ["none", "vivid", "warm", "cool", "bw", "vintage", "cinema", "fade"], description: "Filtro de cor." },
+    adjust: { type: "object", additionalProperties: false, properties: {
+      brightness: { type: "number", minimum: -0.5, maximum: 0.5 }, contrast: { type: "number", minimum: 0.3, maximum: 2 }, saturation: { type: "number", minimum: 0, maximum: 3 } } },
+    transition: { type: "string", enum: ["cut", "dip-black", "dip-white", "flash"], description: "Transição de ENTRADA neste clipe (vinda do clipe anterior)." },
+    transition_duration: { type: "number", minimum: 0.05, maximum: 1 }
+  }
+};
+const ANIM_ENUM = ["none", "fade", "slide-up", "slide-down", "slide-left", "slide-right", "pop", "typewriter"];
+const overlaySchema = {
+  type: "object", additionalProperties: false, required: ["type", "start", "end"],
+  properties: {
+    type: { type: "string", enum: ["text", "image"] },
+    start: { type: "number", minimum: 0 }, end: { type: "number", minimum: 0 },
+    x: { type: "number", description: "Centro horizontal, 0–1 da largura." }, y: { type: "number", description: "Centro vertical, 0–1 da altura." },
+    opacity: { type: "number", minimum: 0, maximum: 1 },
+    anim_in: { type: "string", enum: ANIM_ENUM }, anim_out: { type: "string", enum: ANIM_ENUM.filter(a => a !== "typewriter") },
+    text: { type: "string", maxLength: 300 },
+    font: { type: "string", enum: ["anton", "bebas", "poppins", "poppinsblack", "archivo", "pacifico"] },
+    size: { type: "number", minimum: 0.015, maximum: 0.3, description: "Tamanho da fonte em fração da altura do vídeo (0.06 ≈ título)." },
+    color: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" }, stroke: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" },
+    stroke_width: { type: "number", minimum: 0, maximum: 0.3 }, shadow: { type: "boolean" },
+    box: { type: "boolean" }, box_color: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" },
+    uppercase: { type: "boolean" }, align: { type: "string", enum: ["left", "center", "right"] },
+    media_id: { type: "string", pattern: HEX, description: "Imagem (type=image)." },
+    width: { type: "number", minimum: 0.02, maximum: 2, description: "Largura da imagem em fração da largura do vídeo." }
   }
 };
 const trackSchema = {
@@ -36,13 +61,14 @@ const projectFields = {
   fit: { type: "string", enum: ["cover", "contain"] },
   clip_audio: { type: "object", additionalProperties: false, properties: { volume: { type: "number", minimum: 0, maximum: 2 }, muted: { type: "boolean" } } },
   clips: { type: "array", maxItems: LIMITS.clips, items: clipSchema, description: "Trilha de vídeo, em ordem. Substitui a lista inteira." },
-  tracks: { type: "array", maxItems: LIMITS.tracks, items: trackSchema, description: "Faixas de música/SFX/voz. Substitui a lista inteira." }
+  tracks: { type: "array", maxItems: LIMITS.tracks, items: trackSchema, description: "Faixas de música/SFX/voz. Substitui a lista inteira." },
+  overlays: { type: "array", maxItems: LIMITS.overlays, items: overlaySchema, description: "Camadas de texto e imagem por cima do vídeo. Substitui a lista inteira." }
 };
 
 export const CUT_MCP_TOOLS = [
   { name: "cut_status", description: "Estado do editor de cortes online do MediaForge (render ffmpeg no servidor, sem worker Windows) e limites.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-  { name: "cut_list_media", description: "Lista mídias enviadas ao editor de cortes (vídeo, áudio, imagem) com id, duração, resolução e se tem som.",
+  { name: "cut_list_media", description: "Lista mídias do editor (vídeo, áudio, imagem) com id, duração, resolução e se tem som. Itens library=true são a biblioteca de SFX pronta (whoosh, pop, ding, boom, riser…).",
     inputSchema: { type: "object", additionalProperties: false, properties: { kind: { type: "string", enum: ["video", "audio", "image"] } } } },
   { name: "cut_upload_start", description: "Inicia envio de uma mídia em blocos (MP4/MOV/WEBM/MP3/M4A/WAV/OGG/PNG/JPG). Depois chame cut_upload_chunk em ordem e cut_upload_finish.",
     inputSchema: { type: "object", additionalProperties: false, required: ["filename", "total_bytes"], properties: {
@@ -74,7 +100,15 @@ export const CUT_MCP_NAMES = new Set(CUT_MCP_TOOLS.map(t => t.name));
 export const CUT_MCP_READ_TOOLS = new Set(["cut_status", "cut_list_media", "cut_list_projects", "cut_get_project", "cut_get_render", "cut_list_renders"]);
 
 const editorUrl = id => publicBaseUrl() + "/cortes?project=" + id;
-const mapClip = c => ({ mediaId: c.media_id, in: c.in, out: c.out, ...(c.speed !== undefined ? { speed: c.speed } : {}), ...(c.volume !== undefined ? { volume: c.volume } : {}) });
+const mapClip = c => ({ mediaId: c.media_id, in: c.in, out: c.out, ...(c.speed !== undefined ? { speed: c.speed } : {}), ...(c.volume !== undefined ? { volume: c.volume } : {}),
+  ...(c.filter ? { filter: c.filter } : {}), ...(c.adjust ? { adjust: c.adjust } : {}),
+  ...(c.transition ? { transition: c.transition, transitionDuration: c.transition_duration } : {}) });
+const mapOverlay = o => ({ type: o.type, start: o.start, end: o.end, x: o.x, y: o.y, opacity: o.opacity, animIn: o.anim_in, animOut: o.anim_out,
+  text: o.text, font: o.font, size: o.size, color: o.color?.toLowerCase(), stroke: o.stroke?.toLowerCase(), strokeWidth: o.stroke_width, shadow: o.shadow,
+  box: o.box, boxColor: o.box_color?.toLowerCase(), uppercase: o.uppercase, align: o.align, mediaId: o.media_id, width: o.width });
+const unmapOverlay = o => ({ type: o.type, start: o.start, end: o.end, x: o.x, y: o.y, opacity: o.opacity, anim_in: o.animIn, anim_out: o.animOut,
+  ...(o.type === "text" ? { text: o.text, font: o.font, size: o.size, color: o.color, stroke: o.stroke, stroke_width: o.strokeWidth, shadow: o.shadow, box: o.box, box_color: o.boxColor, uppercase: o.uppercase, align: o.align }
+    : { media_id: o.mediaId, width: o.width }) });
 const mapTrack = t => ({ mediaId: t.media_id, role: t.role, start: t.start, in: t.in, out: t.out, volume: t.volume, fadeIn: t.fade_in, fadeOut: t.fade_out });
 function patchFrom(args) {
   const patch = {};
@@ -85,15 +119,18 @@ function patchFrom(args) {
   if (args.clip_audio !== undefined) patch.clipAudio = args.clip_audio;
   if (Array.isArray(args.clips)) patch.clips = args.clips.map(mapClip);
   if (Array.isArray(args.tracks)) patch.tracks = args.tracks.map(mapTrack);
+  if (Array.isArray(args.overlays)) patch.overlays = args.overlays.map(mapOverlay);
   return patch;
 }
 const projectSummary = p => ({
   projectId: p.id, title: p.title, revision: p.revision, aspectRatio: p.aspectRatio, width: p.width, height: p.height, fps: p.fps, fit: p.fit,
   durationSeconds: p.duration, clipAudio: p.clipAudio, editorUrl: editorUrl(p.id),
-  clips: p.clips.map(c => ({ media_id: c.mediaId, in: c.in, out: c.out, ...(c.speed ? { speed: c.speed } : {}), ...(c.volume !== undefined ? { volume: c.volume } : {}) })),
+  clips: p.clips.map(c => ({ media_id: c.mediaId, in: c.in, out: c.out, ...(c.speed ? { speed: c.speed } : {}), ...(c.volume !== undefined ? { volume: c.volume } : {}),
+    ...(c.filter ? { filter: c.filter } : {}), ...(c.adjust ? { adjust: c.adjust } : {}), ...(c.transition ? { transition: c.transition, transition_duration: c.transitionDuration } : {}) })),
+  overlays: (p.overlays || []).map(unmapOverlay),
   tracks: p.tracks.map(t => ({ media_id: t.mediaId, role: t.role, start: t.start, in: t.in, out: t.out, volume: t.volume, fade_in: t.fadeIn, fade_out: t.fadeOut }))
 });
-const mediaSummary = m => ({ media_id: m.id, name: m.name, kind: m.kind, durationSeconds: m.duration, width: m.width, height: m.height, fps: m.fps, hasAudio: m.hasAudio, sizeBytes: m.size });
+const mediaSummary = m => ({ media_id: m.id, name: m.name, kind: m.kind, ...(m.library ? { library: true } : {}), durationSeconds: m.duration, width: m.width, height: m.height, fps: m.fps, hasAudio: m.hasAudio, sizeBytes: m.size });
 function renderSummary(r) {
   const v = publicRender(r);
   return { renderId: v.id, projectId: v.projectId, status: v.status, progress: v.progress, stage: v.stage, error: v.error ?? null,
@@ -117,7 +154,7 @@ export async function executeCutMcp(name, args = {}) {
     case "cut_list_projects": return { ok: true, projects: (await listProjects()).map(p => ({ projectId: p.id, title: p.title, durationSeconds: p.duration, revision: p.revision, updatedAt: p.updatedAt, editorUrl: editorUrl(p.id) })) };
     case "cut_create_project": {
       const patch = patchFrom(args);
-      const p = await createProject({ title: patch.title, aspectRatio: patch.aspectRatio, fps: patch.fps, clips: patch.clips, tracks: patch.tracks });
+      const p = await createProject({ title: patch.title, aspectRatio: patch.aspectRatio, fps: patch.fps, clips: patch.clips, tracks: patch.tracks, overlays: patch.overlays });
       const extra = {};
       if (patch.fit) extra.fit = patch.fit;
       if (patch.clipAudio) extra.clipAudio = patch.clipAudio;

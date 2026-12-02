@@ -17,9 +17,23 @@ export const LIMITS = Object.freeze({
   clips: 300,
   tracks: 120,
   totalSeconds: 600,
+  overlays: 80,
   minClipSeconds: 1 / 30
 });
 export const ROLES = new Set(["music", "sfx", "voice"]);
+// k = (winAscent + winDescent) / unitsPerEm: libass sizes a font by that box,
+// browsers by the em square. ASS \fs = size * height * k keeps them in step.
+export const FONTS = Object.freeze({
+  anton: { file: "Anton-Regular.ttf", family: "Anton", label: "Anton (impacto)", k: 1.7334, weight: 400 },
+  bebas: { file: "BebasNeue-Regular.ttf", family: "Bebas Neue", label: "Bebas Neue", k: 1.3, weight: 400 },
+  poppins: { file: "Poppins-Bold.ttf", family: "Poppins", label: "Poppins Bold", k: 1.762, weight: 700 },
+  poppinsblack: { file: "Poppins-Black.ttf", family: "Poppins Black", label: "Poppins Black", k: 1.762, weight: 900 },
+  archivo: { file: "ArchivoBlack-Regular.ttf", family: "Archivo Black", label: "Archivo Black", k: 1.347, weight: 400 },
+  pacifico: { file: "Pacifico-Regular.ttf", family: "Pacifico", label: "Pacifico (manuscrita)", k: 1.935, weight: 400 }
+});
+export const ANIMS = new Set(["none", "fade", "slide-up", "slide-down", "slide-left", "slide-right", "pop", "typewriter"]);
+export const FILTERS = new Set(["none", "vivid", "warm", "cool", "bw", "vintage", "cinema", "fade"]);
+export const TRANSITIONS = new Set(["cut", "dip-black", "dip-white", "flash"]);
 export const FORMATS = Object.freeze({
   "9:16": { width: 1080, height: 1920 },
   "16:9": { width: 1920, height: 1080 },
@@ -166,6 +180,26 @@ export async function finishUpload(uploadId) {
   return record;
 }
 
+// Imports a file generated on the server (e.g. the SFX library) into the media store.
+export async function importGeneratedMedia(path, name, extra = {}) {
+  await ensureDirs();
+  const ext = extensionOf(name);
+  const kind = kindOfExtension(ext);
+  if (!kind) throw httpError(422, "Formato não suportado.", "UNSUPPORTED_FORMAT");
+  const info = await probeMedia(path);
+  const id = newId();
+  const file = join(mediaDir(), id + "." + ext);
+  await rename(path, file);
+  const st = await stat(file);
+  const record = { id, name: cleanName(name), ext, kind, size: st.size, sha256: await fileSha256(file),
+    duration: kind === "image" ? null : round3(info.duration), width: info.width ?? null, height: info.height ?? null,
+    fps: info.fps ?? null, hasVideo: kind !== "audio" && info.hasVideo, hasAudio: kind !== "image" && info.hasAudio,
+    rotation: 0, createdAt: new Date().toISOString(), thumbnail: false, ...extra };
+  try { record.thumbnail = await makeThumbnail(file, join(mediaDir(), id + ".thumb.png"), record); } catch { record.thumbnail = false; }
+  await writeJsonAtomic(join(mediaDir(), id + ".json"), record);
+  return record;
+}
+
 export async function discardUpload(uploadId) {
   assertId(uploadId, "upload");
   await rm(join(uploadsDir(), uploadId + ".part"), { force: true });
@@ -222,7 +256,8 @@ export async function deleteMedia(id) {
 /* ---------------- projects ---------------- */
 
 export function mediaIdsOf(project) {
-  return new Set([...(project.clips || []).map(c => c.mediaId), ...(project.tracks || []).map(t => t.mediaId)]);
+  return new Set([...(project.clips || []).map(c => c.mediaId), ...(project.tracks || []).map(t => t.mediaId),
+    ...(project.overlays || []).filter(o => o.mediaId).map(o => o.mediaId)]);
 }
 
 function num(value, field, { min = -Infinity, max = Infinity } = {}) {
@@ -239,7 +274,7 @@ export function makeCutProject({ title, aspectRatio = "9:16", fps = 30 } = {}) {
     id: newId(), kind: "cut-project", version: 1, title: cleanName(title || "Novo corte"), revision: 0,
     aspectRatio: FORMATS[aspectRatio] ? aspectRatio : "9:16", width: format.width, height: format.height,
     fps: [24, 25, 30, 60].includes(Number(fps)) ? Number(fps) : 30, fit: "cover",
-    clipAudio: { volume: 1, muted: false }, clips: [], tracks: [], createdAt: now, updatedAt: now
+    clipAudio: { volume: 1, muted: false }, clips: [], tracks: [], overlays: [], createdAt: now, updatedAt: now
   };
 }
 
@@ -279,6 +314,24 @@ export async function normalizeCutProject(input, mediaLookup) {
     if (clip.out - clip.in < frame - 1e-6) throw httpError(422, "Clipe " + (i + 1) + ": duração menor que 1 quadro.", "CLIP_TOO_SHORT");
     if (raw.volume !== undefined) clip.volume = num(raw.volume, "clips[" + i + "].volume", { min: 0, max: 2 });
     if (raw.speed !== undefined && Number(raw.speed) !== 1) clip.speed = num(raw.speed, "clips[" + i + "].speed", { min: 0.25, max: 4 });
+    if (raw.filter && raw.filter !== "none") {
+      if (!FILTERS.has(raw.filter)) throw httpError(422, "Clipe " + (i + 1) + ": filtro inválido.", "INVALID_FILTER");
+      clip.filter = raw.filter;
+    }
+    const adj = raw.adjust && typeof raw.adjust === "object" ? raw.adjust : null;
+    if (adj) {
+      const a = {
+        brightness: num(adj.brightness ?? 0, "clips[" + i + "].adjust.brightness", { min: -0.5, max: 0.5 }),
+        contrast: num(adj.contrast ?? 1, "clips[" + i + "].adjust.contrast", { min: 0.3, max: 2 }),
+        saturation: num(adj.saturation ?? 1, "clips[" + i + "].adjust.saturation", { min: 0, max: 3 })
+      };
+      if (a.brightness !== 0 || a.contrast !== 1 || a.saturation !== 1) clip.adjust = a;
+    }
+    if (raw.transition && raw.transition !== "cut") {
+      if (!TRANSITIONS.has(raw.transition)) throw httpError(422, "Clipe " + (i + 1) + ": transição inválida.", "INVALID_TRANSITION");
+      clip.transition = raw.transition;
+      clip.transitionDuration = num(raw.transitionDuration ?? 0.2, "clips[" + i + "].transitionDuration", { min: 0.05, max: 1 });
+    }
     total += (clip.out - clip.in) / (clip.speed || 1);
     clips.push(clip);
   }
@@ -297,7 +350,42 @@ export async function normalizeCutProject(input, mediaLookup) {
     t.fadeOut = num(raw.fadeOut ?? 0, "tracks[" + i + "].fadeOut", { min: 0, max: 10 });
     tracks.push(t);
   }
-  p.clips = clips; p.tracks = tracks;
+  if (!Array.isArray(p.overlays ?? []) || (p.overlays ?? []).length > LIMITS.overlays) throw httpError(422, "Lista de camadas inválida (máx. " + LIMITS.overlays + ").", "INVALID_OVERLAYS");
+  const overlays = [];
+  for (const [i, raw] of (p.overlays ?? []).entries()) {
+    const where = "overlays[" + i + "]";
+    const type = raw?.type === "image" ? "image" : "text";
+    const o = { id: itemId(raw?.id), type,
+      start: num(raw.start ?? 0, where + ".start", { min: 0, max: LIMITS.totalSeconds }),
+      end: num(raw.end ?? (Number(raw.start ?? 0) + 2), where + ".end", { min: 0, max: LIMITS.totalSeconds }),
+      x: num(raw.x ?? 0.5, where + ".x", { min: -0.5, max: 1.5 }),
+      y: num(raw.y ?? (type === "text" ? 0.2 : 0.5), where + ".y", { min: -0.5, max: 1.5 }),
+      opacity: num(raw.opacity ?? 1, where + ".opacity", { min: 0, max: 1 }),
+      animIn: ANIMS.has(raw.animIn) ? raw.animIn : "fade",
+      animOut: ANIMS.has(raw.animOut) && raw.animOut !== "typewriter" ? raw.animOut : "fade" };
+    if (o.end - o.start < 0.05) throw httpError(422, "Camada " + (i + 1) + ": tempo inválido.", "OVERLAY_TIME");
+    if (type === "text") {
+      o.text = String(raw.text ?? "").replace(/[\u0000-\u0009\u000b-\u001f\u007f{}\\]/g, "").slice(0, 300);
+      if (!o.text.trim()) continue;
+      o.font = Object.hasOwn(FONTS, raw.font) ? raw.font : "anton";
+      o.size = num(raw.size ?? 0.07, where + ".size", { min: 0.015, max: 0.3 });
+      o.color = /^#[0-9a-f]{6}$/i.test(raw.color ?? "") ? raw.color.toLowerCase() : "#ffffff";
+      o.stroke = /^#[0-9a-f]{6}$/i.test(raw.stroke ?? "") ? raw.stroke.toLowerCase() : "#000000";
+      o.strokeWidth = num(raw.strokeWidth ?? 0.06, where + ".strokeWidth", { min: 0, max: 0.3 });
+      o.shadow = raw.shadow !== false;
+      o.box = raw.box === true;
+      o.boxColor = /^#[0-9a-f]{6}$/i.test(raw.boxColor ?? "") ? raw.boxColor.toLowerCase() : "#000000";
+      o.uppercase = raw.uppercase === true;
+      o.align = ["left", "center", "right"].includes(raw.align) ? raw.align : "center";
+    } else {
+      const m = await media(raw.mediaId);
+      if (m.kind !== "image") throw httpError(422, "Camada " + (i + 1) + ": use uma imagem (PNG/JPG/WEBP).", "OVERLAY_NOT_IMAGE");
+      o.mediaId = m.id;
+      o.width = num(raw.width ?? 0.4, where + ".width", { min: 0.02, max: 2 });
+    }
+    overlays.push(o);
+  }
+  p.clips = clips; p.tracks = tracks; p.overlays = overlays;
   delete p.texts;
   return p;
 }
@@ -309,8 +397,8 @@ export function projectDuration(project) {
 export async function createProject(options) {
   await ensureDirs();
   const project = makeCutProject(options || {});
-  if (options?.clips || options?.tracks) {
-    Object.assign(project, await normalizeCutProject({ ...project, clips: options.clips || [], tracks: options.tracks || [] }, getMedia));
+  if (options?.clips || options?.tracks || options?.overlays) {
+    Object.assign(project, await normalizeCutProject({ ...project, clips: options.clips || [], tracks: options.tracks || [], overlays: options.overlays || [] }, getMedia));
   }
   project.revision = 1;
   project.duration = projectDuration(project);
@@ -335,7 +423,7 @@ export async function listProjects() {
   return out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 }
 
-const EDITABLE = ["title", "aspectRatio", "fps", "fit", "clipAudio", "clips", "tracks"];
+const EDITABLE = ["title", "aspectRatio", "fps", "fit", "clipAudio", "clips", "tracks", "overlays"];
 let writeChain = Promise.resolve();
 export function updateProject(id, patch, expectedRevision) {
   const run = writeChain.then(async () => {

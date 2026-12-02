@@ -20,8 +20,13 @@ const ROLE_NAME = { music: "Música", sfx: "SFX", voice: "Voz" };
 
 const state = {
   project: null, media: new Map(), filter: "", selected: null, t: 0, playing: false,
-  zoom: 90, undo: [], redo: [], dirty: 0, saving: false, savedDirty: 0
+  zoom: 90, undo: [], redo: [], dirty: 0, saving: false, savedDirty: 0, fonts: []
 };
+const FILTER_NAMES = { none: "Nenhum", vivid: "Vivo", warm: "Quente", cool: "Frio", bw: "Preto e branco", vintage: "Vintage", cinema: "Cinema", fade: "Desbotado" };
+const FILTER_CSS = { vivid: "saturate(1.35) contrast(1.06)", warm: "sepia(.18) saturate(1.12)", cool: "saturate(.95) hue-rotate(-12deg) brightness(1.02)",
+  bw: "grayscale(1) contrast(1.12)", vintage: "sepia(.35) contrast(.95) saturate(.85)", cinema: "contrast(1.12) saturate(.9)", fade: "contrast(.85) brightness(1.04) saturate(.8)" };
+const TRANS_NAMES = { cut: "Corte seco", "dip-black": "Passagem pelo preto", "dip-white": "Passagem pelo branco", flash: "Flash branco" };
+const ANIM_NAMES = { none: "Nenhuma", fade: "Aparecer (fade)", "slide-up": "Subir", "slide-down": "Descer", "slide-left": "Da direita", "slide-right": "Da esquerda", pop: "Pop", typewriter: "Máquina de escrever" };
 
 /* ---------------- API ---------------- */
 async function api(path, { method = "GET", body, raw } = {}) {
@@ -54,7 +59,7 @@ function clipAt(t) {
 }
 const media = id => state.media.get(id);
 
-function snapshot() { return JSON.stringify({ clips: P().clips, tracks: P().tracks, clipAudio: P().clipAudio, fit: P().fit, aspectRatio: P().aspectRatio, fps: P().fps, title: P().title }); }
+function snapshot() { return JSON.stringify({ clips: P().clips, tracks: P().tracks, overlays: P().overlays, clipAudio: P().clipAudio, fit: P().fit, aspectRatio: P().aspectRatio, fps: P().fps, title: P().title }); }
 function commit(mutator) {
   state.undo.push(snapshot()); if (state.undo.length > 120) state.undo.shift(); state.redo = [];
   mutator();
@@ -78,10 +83,10 @@ async function save() {
   const p = P();
   try {
     const out = await api("/projects/" + p.id, { method: "PUT", body: { expectedRevision: p.revision,
-      project: { title: p.title, aspectRatio: p.aspectRatio, fps: p.fps, fit: p.fit, clipAudio: p.clipAudio, clips: p.clips, tracks: p.tracks } } });
+      project: { title: p.title, aspectRatio: p.aspectRatio, fps: p.fps, fit: p.fit, clipAudio: p.clipAudio, clips: p.clips, tracks: p.tracks, overlays: p.overlays } } });
     p.revision = out.project.revision; p.duration = out.project.duration;
     if (state.dirty === sent) { // nothing changed meanwhile: adopt normalized server values
-      p.clips = out.project.clips; p.tracks = out.project.tracks; p.clipAudio = out.project.clipAudio; renderAll();
+      p.clips = out.project.clips; p.tracks = out.project.tracks; p.overlays = out.project.overlays || []; p.clipAudio = out.project.clipAudio; renderAll();
     }
     state.savedDirty = sent;
     setSaveState(state.dirty === sent ? "ok" : "dirty");
@@ -109,6 +114,8 @@ async function refreshProjectList(select = true) {
 async function openProject(id) {
   await flushSave();
   const { project } = await api("/projects/" + id);
+  project.overlays = project.overlays || [];
+  for (const n of layerEls.values()) n.remove(); layerEls.clear();
   state.project = project; state.undo = []; state.redo = []; state.selected = null; state.dirty = state.savedDirty = 0;
   history.replaceState(null, "", "/cortes?project=" + id);
   $("#titleInput").value = project.title; $("#projectSelect").value = id;
@@ -160,23 +167,29 @@ async function uploadMany(files) { for (const f of files) await uploadFile(f); }
 /* ---------------- media bin ---------------- */
 function renderMedia() {
   const list = $("#mediaList"); list.textContent = "";
-  const items = [...state.media.values()].filter(m => !state.filter || m.kind === state.filter);
+  const items = [...state.media.values()].filter(m => state.filter === "sfx" ? m.library : !m.library && (!state.filter || m.kind === state.filter));
   $("#mediaCount").textContent = state.media.size;
   if (!items.length) { list.append(el("p", { class: "muted" }, "Nenhuma mídia ainda.")); return; }
   for (const m of items) {
     const thumb = el("div", { class: "thumb" + (m.kind === "audio" ? " audio" : ""), style: m.thumbUrl ? "background-image:url('" + m.thumbUrl + "')" : "" },
       m.duration ? el("span", { class: "dur" }, tc(m.duration)) : null);
     const btns = el("div", { class: "btns" });
-    if (m.kind !== "audio") btns.append(el("button", { onclick: () => addClip(m) }, "+ Timeline"));
-    else {
+    if (m.library) {
+      btns.append(el("button", { title: "Ouvir", onclick: () => previewSound(m) }, "▶"));
+      btns.append(el("button", { onclick: () => addTrack(m, "sfx") }, "+ SFX"));
+    } else if (m.kind !== "audio") {
+      btns.append(el("button", { onclick: () => addClip(m) }, "+ Timeline"));
+      if (m.kind === "image") btns.append(el("button", { title: "Colocar por cima do vídeo", onclick: () => addImageOverlay(m) }, "+ Sobrepor"));
+    } else {
       btns.append(el("button", { onclick: () => addTrack(m, "music") }, "+ Música"));
       btns.append(el("button", { onclick: () => addTrack(m, "sfx") }, "+ SFX"));
       btns.append(el("button", { onclick: () => addTrack(m, "voice") }, "+ Voz"));
     }
     if (m.kind === "video" && m.hasAudio) btns.append(el("button", { title: "Usar só o som deste vídeo", onclick: () => addTrack(m, "sfx") }, "+ Som"));
-    btns.append(el("button", { class: "del", title: "Apagar mídia", onclick: () => removeMedia(m) }, "✕"));
+    if (!m.library) btns.append(el("button", { class: "del", title: "Apagar mídia", onclick: () => removeMedia(m) }, "✕"));
     const item = el("div", { class: "item", draggable: "true" }, thumb,
       el("div", { class: "meta" }, el("span", { class: "name", title: m.name }, m.name),
+        m.library ? el("span", { class: "lib" }, "BIBLIOTECA") : null,
         el("span", { class: "kind" }, m.kind + (m.width ? " · " + m.width + "×" + m.height : "") + (m.kind === "video" && !m.hasAudio ? " · mudo" : "")), btns));
     item.addEventListener("dragstart", e => { e.dataTransfer.setData("text/mediaforge-media", m.id); e.dataTransfer.effectAllowed = "copy"; });
     list.append(item);
@@ -208,12 +221,29 @@ function addTrack(m, role, start) {
 }
 function selectedItem() {
   const s = state.selected; if (!s || !P()) return null;
-  return s.type === "clip" ? P().clips.find(c => c.id === s.id) : P().tracks.find(t => t.id === s.id);
+  return s.type === "clip" ? P().clips.find(c => c.id === s.id) : s.type === "overlay" ? P().overlays.find(o => o.id === s.id) : P().tracks.find(t => t.id === s.id);
+}
+let soundPreview;
+function previewSound(m) { soundPreview?.pause(); soundPreview = new Audio(m.fileUrl); soundPreview.play().catch(() => {}); }
+function addTextOverlay() {
+  if (!P()) return;
+  const start = r3(state.t), end = r3(Math.max(start + 0.5, Math.min(start + 2, total() || start + 2)));
+  const o = { id: uid(), type: "text", text: "SEU TEXTO", start, end, x: 0.5, y: 0.2, opacity: 1, animIn: "pop", animOut: "fade",
+    font: "anton", size: 0.06, color: "#ffffff", stroke: "#000000", strokeWidth: 0.06, shadow: true, box: false, boxColor: "#000000", uppercase: false, align: "center" };
+  commit(() => { P().overlays.push(o); state.selected = { type: "overlay", id: o.id }; });
+  setTimeout(() => document.querySelector("#inspector textarea")?.select(), 30);
+}
+function addImageOverlay(m) {
+  if (!P()) return;
+  const start = r3(state.t);
+  const o = { id: uid(), type: "image", mediaId: m.id, start, end: r3(start + 2), x: 0.5, y: 0.5, width: 0.4, opacity: 1, animIn: "pop", animOut: "fade" };
+  commit(() => { P().overlays.push(o); state.selected = { type: "overlay", id: o.id }; });
 }
 function deleteSelected() {
   const s = state.selected; if (!s) return;
   commit(() => {
     if (s.type === "clip") P().clips = P().clips.filter(c => c.id !== s.id);
+    else if (s.type === "overlay") P().overlays = P().overlays.filter(o => o.id !== s.id);
     else P().tracks = P().tracks.filter(t => t.id !== s.id);
     state.selected = null;
   });
@@ -223,6 +253,7 @@ function duplicateSelected() {
   commit(() => {
     const copy = { ...it, id: uid() };
     if (state.selected.type === "clip") { const i = P().clips.indexOf(it); P().clips.splice(i + 1, 0, copy); }
+    else if (state.selected.type === "overlay") { const d = it.end - it.start; copy.start = r3(it.end); copy.end = r3(it.end + d); P().overlays.push(copy); }
     else { copy.start = r3(it.start + (it.out - it.in)); P().tracks.push(copy); }
     state.selected = { type: state.selected.type, id: copy.id };
   });
@@ -230,6 +261,11 @@ function duplicateSelected() {
 function split() {
   if (!P()) return;
   const f = frameDur();
+  if (state.selected?.type === "overlay") {
+    const o = selectedItem();
+    if (state.t <= o.start + 0.05 || state.t >= o.end - 0.05) return toast("Coloque o playhead dentro da camada selecionada.");
+    return commit(() => { const b = { ...o, id: uid(), start: r3(state.t) }; o.end = r3(state.t); o.animOut = "none"; b.animIn = "none"; P().overlays.push(b); state.selected = { type: "overlay", id: b.id }; });
+  }
   if (state.selected?.type === "track") {
     const t = selectedItem(); const local = t.in + (state.t - t.start);
     if (local <= t.in + 0.05 || local >= t.out - 0.05) return toast("Coloque o playhead dentro da faixa selecionada.");
@@ -266,8 +302,11 @@ function applyFrame(t, playing) {
   const p = P(); if (!p) return;
   $("#empty").style.display = p.clips.length ? "none" : "grid";
   const hit = clipAt(Math.min(t, Math.max(0, total() - 1e-4)));
+  renderLayers(t); renderDip(t, hit);
   if (!hit) { showLayer(null); vids.forEach(v => v.pause()); return; }
   const m = media(hit.clip.mediaId); if (!m) return;
+  const look = clipCss(hit.clip);
+  vids.forEach(v => { if (v.style.filter !== look) v.style.filter = look; }); $("#still").style.filter = look;
   const speed = hit.clip.speed || 1;
   const local = hit.clip.in + (t - hit.start) * speed;
   if (m.kind === "image") {
@@ -291,6 +330,105 @@ function applyFrame(t, playing) {
     if (nm && nm.kind === "video") { const sb = vids[1 - activeVid]; if (sb.dataset.src !== nm.fileUrl || Math.abs(sb.currentTime - next.in) > 0.05) prepareVideo(sb, nm, next.in, next.speed || 1); }
   }
   syncAudio(t, playing);
+}
+function clipCss(c) {
+  let f = FILTER_CSS[c.filter] || "";
+  if (c.adjust) f += " brightness(" + (1 + c.adjust.brightness) + ") contrast(" + c.adjust.contrast + ") saturate(" + c.adjust.saturation + ")";
+  return f.trim() || "none";
+}
+function renderDip(t, hit) {
+  const d = $("#dip"); let op = 0, color = "#000";
+  if (hit) {
+    const len = clipLen(hit.clip), lt = t - hit.start, c = hit.clip, next = P().clips[hit.i + 1];
+    const din = Math.min(c.transitionDuration || 0.2, len / 2), dout = Math.min(next?.transitionDuration || 0.2, len / 2);
+    if (c.transition && c.transition !== "cut" && lt < din) { op = 1 - lt / din; color = c.transition === "dip-black" ? "#000" : "#fff"; }
+    else if (next && /^dip-/.test(next.transition || "") && len - lt < dout) { op = 1 - (len - lt) / dout; color = next.transition === "dip-black" ? "#000" : "#fff"; }
+  }
+  d.style.opacity = op; d.style.background = color;
+}
+const fontById = id => state.fonts.find(f => f.id === id) || state.fonts[0] || { family: "Anton", k: 1.73, weight: 400 };
+function animWindow(o) {
+  const len = o.end - o.start;
+  const inD = o.animIn === "none" ? 0 : o.animIn === "typewriter" ? Math.min(len * 0.6, Math.max(0.5, (o.text || "").length * 0.045)) : Math.min(0.3, len / 3);
+  const outD = o.animOut === "none" ? 0 : Math.min(0.25, len / 3);
+  return { inD, outD };
+}
+const layerEls = new Map();
+function renderLayers(t) {
+  const box = $("#layers"), p = P(); if (!p) return;
+  const W = box.clientWidth, H = box.clientHeight; if (!W || !H) return;
+  const live = new Set();
+  p.overlays.forEach((o, z) => {
+    if (t < o.start || t >= o.end) return;
+    live.add(o.id);
+    let n = layerEls.get(o.id);
+    if (!n || n.dataset.type !== o.type) {
+      n?.remove();
+      n = el("div", { class: "layer " + o.type, "data-id": o.id, "data-type": o.type });
+      if (o.type === "image") n.append(el("img", { alt: "" })); else n.append(el("span"));
+      n.addEventListener("pointerdown", e => dragLayer(e, o.id));
+      box.append(n); layerEls.set(o.id, n);
+    }
+    n.style.zIndex = 10 + z;
+    n.classList.toggle("sel", state.selected?.id === o.id);
+    const { inD, outD } = animWindow(o);
+    const pin = inD ? clamp((t - o.start) / inD, 0, 1) : 1, pout = outD ? clamp((o.end - t) / outD, 0, 1) : 1;
+    let alpha = o.opacity, dx = 0, dy = 0, sc = 1;
+    const slide = { "slide-up": [0, 0.05 * H], "slide-down": [0, -0.05 * H], "slide-left": [0.08 * W, 0], "slide-right": [-0.08 * W, 0] };
+    if (pin < 1) {
+      if (o.animIn === "fade") alpha *= pin;
+      else if (slide[o.animIn]) { alpha *= Math.min(1, pin / 0.6); dx += slide[o.animIn][0] * (1 - pin); dy += slide[o.animIn][1] * (1 - pin); }
+      else if (o.animIn === "pop") { alpha *= Math.min(1, pin / 0.4); sc = pin < 0.65 ? 0.3 + 0.82 * pin / 0.65 : 1.12 - 0.12 * (pin - 0.65) / 0.35; }
+    }
+    if (pout < 1) {
+      if (o.animOut === "fade") alpha *= pout;
+      else if (slide[o.animOut]) { alpha *= Math.min(1, pout / 0.6); dx -= slide[o.animOut][0] * (1 - pout); dy -= slide[o.animOut][1] * (1 - pout); }
+      else if (o.animOut === "pop") { alpha *= Math.min(1, pout / 0.5); sc *= 1 - 0.8 * (1 - pout); }
+    }
+    const anchor = o.type === "text" && o.align === "left" ? "0%" : o.type === "text" && o.align === "right" ? "-100%" : "-50%";
+    n.style.left = (o.x * W) + "px"; n.style.top = (o.y * H) + "px"; n.style.opacity = alpha;
+    n.style.transform = "translate(" + dx + "px," + dy + "px) translate(" + anchor + ",-50%) scale(" + sc + ")";
+    if (o.type === "image") {
+      const m = media(o.mediaId); const img = n.firstChild;
+      if (m && img.dataset.src !== m.fileUrl) { img.src = m.fileUrl; img.dataset.src = m.fileUrl; }
+      n.style.width = (o.width * W) + "px";
+    } else {
+      const f = fontById(o.font), em = o.size * H, span = n.firstChild;
+      let text = o.uppercase ? o.text.toLocaleUpperCase("pt-BR") : o.text;
+      if (o.animIn === "typewriter" && pin < 1) text = [...text].slice(0, Math.floor([...text].length * pin)).join("");
+      if (span.textContent !== text) span.textContent = text;
+      n.style.fontFamily = "'" + f.family + "'"; n.style.fontWeight = f.weight; n.style.fontSize = em + "px"; n.style.lineHeight = f.k;
+      n.style.textAlign = o.align; n.style.color = o.color;
+      if (o.box) { span.style.background = o.boxColor; span.style.padding = "0 .28em"; n.style.webkitTextStroke = "0"; n.style.textShadow = "none"; }
+      else {
+        span.style.background = "none"; span.style.padding = "0";
+        n.style.webkitTextStroke = (2 * o.strokeWidth * em) + "px " + o.stroke;
+        n.style.textShadow = o.shadow ? (em * 0.05) + "px " + (em * 0.05) + "px 0 rgba(0,0,0,.6)" : "none";
+      }
+    }
+  });
+  for (const [id, n] of layerEls) if (!live.has(id)) { n.remove(); layerEls.delete(id); }
+}
+function dragLayer(e, id) {
+  if (e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  const o = P().overlays.find(x => x.id === id); if (!o) return;
+  pause();
+  state.selected = { type: "overlay", id }; renderInspector(); renderTimeline();
+  const box = $("#layers").getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY, ox = o.x, oy = o.y, before = snapshot();
+  let moved = false;
+  const mv = ev => {
+    moved = true;
+    o.x = r3(clamp(ox + (ev.clientX - x0) / box.width, -0.5, 1.5));
+    o.y = r3(clamp(oy + (ev.clientY - y0) / box.height, -0.5, 1.5));
+    if (Math.abs(o.x - 0.5) < 0.012) o.x = 0.5;
+    renderLayers(state.t);
+  };
+  const up = () => {
+    window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up);
+    if (moved) { state.undo.push(before); state.redo = []; changed(); }
+  };
+  window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up);
 }
 function syncAudio(t, playing) {
   const p = P();
@@ -366,7 +504,7 @@ function block(cls, left, width, label, item, type) {
 }
 function renderTimeline() {
   const p = P(); if (!p) return;
-  const tracksEnd = p.tracks.reduce((s, t) => Math.max(s, t.start + t.out - t.in), 0);
+  const tracksEnd = Math.max(p.tracks.reduce((s, t) => Math.max(s, t.start + t.out - t.in), 0), p.overlays.reduce((s, o) => Math.max(s, o.end), 0));
   const width = Math.max($("#tlScroll").clientWidth, X(Math.max(total(), tracksEnd) + 5));
   $("#tlContent").style.width = width + "px";
   renderRuler(width);
@@ -381,6 +519,14 @@ function renderTimeline() {
     const m = media(t.mediaId);
     $(ROLE_LANE[t.role]).append(block(t.role, X(t.start), X(t.out - t.in), (m?.name || "áudio ausente"), t, "track"));
   }
+  const lo = $("#laneOverlay"); lo.textContent = "";
+  const rowEnd = [-1, -1];
+  [...p.overlays].sort((a, b) => a.start - b.start).forEach(o => {
+    let row = rowEnd.findIndex(e => o.start >= e - 1e-6); if (row < 0) row = rowEnd[0] <= rowEnd[1] ? 0 : 1;
+    rowEnd[row] = o.end;
+    const label = o.type === "text" ? "T  " + (o.text || "").replace(/\s+/g, " ") : "🖼 " + (media(o.mediaId)?.name || "imagem");
+    lo.append(block("overlay" + (o.type === "image" ? " img" : "") + (row ? " row1" : ""), X(o.start), X(o.end - o.start), label, o, "overlay"));
+  });
 }
 function renderPlayhead() {
   $("#playhead").style.left = X(state.t) + "px";
@@ -396,6 +542,7 @@ function followPlayhead() {
 function snapPoints(excludeId) {
   const pts = [0, state.t, total(), ...clipStarts()];
   for (const t of P().tracks) if (t.id !== excludeId) pts.push(t.start, t.start + t.out - t.in);
+  for (const o of P().overlays) if (o.id !== excludeId) pts.push(o.start, o.end);
   return pts;
 }
 function snap(sec, excludeId) {
@@ -433,6 +580,16 @@ function startDrag(e, type, item) {
         const mk = $("#dropMarker"); mk.style.display = "block";
         mk.style.left = X(dropIndex < starts.length ? starts[dropIndex] : total()) + "px";
         return;
+      }
+    } else if (type === "overlay") {
+      const len = orig.end - orig.start;
+      if (handle === "l") item.start = r3(clamp(snap(orig.start + dx, item.id), 0, orig.end - 0.05));
+      else if (handle === "r") item.end = r3(Math.max(orig.start + 0.05, snap(orig.end + dx, item.id)));
+      else {
+        let start = Math.max(0, orig.start + dx);
+        const sS = snap(start, item.id), sE = snap(start + len, item.id) - len;
+        start = Math.abs(sS - start) <= Math.abs(sE - start) ? sS : sE;
+        item.start = r3(Math.max(0, start)); item.end = r3(item.start + len);
       }
     } else {
       if (handle === "l") {
@@ -487,10 +644,77 @@ function selectField(label, value, options, onchange) {
   s.addEventListener("change", () => onchange(s.value));
   return el("div", { class: "field" }, el("label", {}, label), s);
 }
+function colorField(label, value, onchange) {
+  const input = el("input", { type: "color", value });
+  input.addEventListener("change", () => onchange(input.value));
+  return el("div", { class: "field" }, el("label", {}, label), input);
+}
+function checkField(label, value, onchange) {
+  const input = el("input", { type: "checkbox", ...(value ? { checked: true } : {}) });
+  input.addEventListener("change", () => onchange(input.checked));
+  return el("label", { class: "chk" }, input, label);
+}
+function overlayInspector(box, o) {
+  const edit = fn => commit(fn);
+  const live = (fn) => (v, isLive) => { fn(v); if (isLive) renderLayers(state.t); };
+  box.append(el("h3", {}, o.type === "text" ? "Texto" : "Imagem"), el("div", { class: "sub" }, tc(o.start) + " → " + tc(o.end)));
+  if (o.type === "text") {
+    const ta = el("textarea", { rows: 3 }); ta.value = o.text;
+    ta.addEventListener("input", () => { o.text = ta.value; renderLayers(state.t); });
+    ta.addEventListener("change", () => edit(() => { o.text = ta.value.slice(0, 300) || " "; }));
+    box.append(el("div", { class: "field" }, el("label", {}, "Texto"), ta));
+    box.append(selectField("Fonte", o.font, state.fonts.map(f => [f.id, f.label]), v => edit(() => { o.font = v; })));
+    box.append(rangeField("Tamanho", o.size, live(v => { o.size = v; }), { min: 0.015, max: 0.2, step: 0.001, fmt: v => Math.round(v * 1000) / 10 + "%" }));
+    box.append(el("div", { class: "grid2" }, colorField("Cor", o.color, v => edit(() => { o.color = v; })),
+      o.box ? colorField("Cor da caixa", o.boxColor, v => edit(() => { o.boxColor = v; })) : colorField("Contorno", o.stroke, v => edit(() => { o.stroke = v; }))));
+    if (!o.box) box.append(rangeField("Espessura do contorno", o.strokeWidth, live(v => { o.strokeWidth = v; }), { min: 0, max: 0.25, step: 0.005, fmt: v => Math.round(v * 100) + "" }));
+    box.append(el("div", { class: "btnrow" },
+      checkField("Caixa de fundo", o.box, v => edit(() => { o.box = v; })),
+      checkField("Sombra", o.shadow, v => edit(() => { o.shadow = v; })),
+      checkField("MAIÚSCULAS", o.uppercase, v => edit(() => { o.uppercase = v; }))));
+    box.append(selectField("Alinhamento", o.align, [["center", "Centro"], ["left", "Esquerda"], ["right", "Direita"]], v => edit(() => { o.align = v; })));
+  } else {
+    box.append(rangeField("Largura", o.width, live(v => { o.width = v; }), { min: 0.03, max: 1.5, step: 0.005 }));
+  }
+  box.append(rangeField("Opacidade", o.opacity, live(v => { o.opacity = v; })));
+  box.append(el("div", { class: "grid2" },
+    rangeField("Posição X", o.x, live(v => { o.x = v; }), { min: -0.2, max: 1.2, step: 0.005 }),
+    rangeField("Posição Y", o.y, live(v => { o.y = v; }), { min: -0.2, max: 1.2, step: 0.005 })));
+  box.append(el("div", { class: "btnrow" },
+    el("button", { onclick: () => edit(() => { o.x = 0.5; }) }, "Centralizar X"),
+    el("button", { onclick: () => edit(() => { o.y = 0.15; }) }, "Topo"),
+    el("button", { onclick: () => edit(() => { o.y = 0.5; }) }, "Meio"),
+    el("button", { onclick: () => edit(() => { o.y = 0.82; }) }, "Base")));
+  box.append(el("div", { class: "sec" }, "TEMPO E ANIMAÇÃO"));
+  box.append(el("div", { class: "grid2" },
+    numField("Início (s)", o.start, v => edit(() => { o.start = r3(clamp(v, 0, o.end - 0.05)); })),
+    numField("Fim (s)", o.end, v => edit(() => { o.end = r3(Math.max(o.start + 0.05, v)); }))));
+  box.append(el("div", { class: "btnrow" },
+    el("button", { onclick: () => edit(() => { const d = o.end - o.start; o.start = r3(state.t); o.end = r3(state.t + d); }) }, "Começar no playhead"),
+    el("button", { onclick: () => edit(() => { o.end = r3(Math.max(o.start + 0.05, state.t)); }) }, "Terminar no playhead")));
+  const animOpts = Object.entries(ANIM_NAMES).filter(([k]) => o.type === "text" || k !== "typewriter");
+  box.append(selectField("Entrada", o.animIn, animOpts, v => edit(() => { o.animIn = v; })));
+  box.append(selectField("Saída", o.animOut, animOpts.filter(([k]) => k !== "typewriter"), v => edit(() => { o.animOut = v; })));
+  box.append(el("div", { class: "btnrow" }, el("button", { onclick: split }, "✂ Dividir"), el("button", { onclick: duplicateSelected }, "Duplicar"), el("button", { class: "danger", onclick: deleteSelected }, "Apagar")));
+}
+function clipLookInspector(box, it) {
+  const edit = fn => commit(fn);
+  box.append(el("div", { class: "sec" }, "COR E TRANSIÇÃO"));
+  box.append(selectField("Filtro", it.filter || "none", Object.entries(FILTER_NAMES), v => edit(() => { if (v === "none") delete it.filter; else it.filter = v; })));
+  const adj = it.adjust || { brightness: 0, contrast: 1, saturation: 1 };
+  const setAdj = (k, v, isLive) => { it.adjust = { ...adj, ...(it.adjust || {}), [k]: v }; if (isLive) applyFrame(state.t, state.playing); };
+  box.append(rangeField("Brilho", adj.brightness, (v, l) => setAdj("brightness", v, l), { min: -0.4, max: 0.4, step: 0.01, fmt: v => (v > 0 ? "+" : "") + Math.round(v * 100) }));
+  box.append(rangeField("Contraste", adj.contrast, (v, l) => setAdj("contrast", v, l), { min: 0.5, max: 1.8, step: 0.01 }));
+  box.append(rangeField("Saturação", adj.saturation, (v, l) => setAdj("saturation", v, l), { min: 0, max: 2.5, step: 0.01 }));
+  if (it.adjust) box.append(el("div", { class: "btnrow" }, el("button", { onclick: () => edit(() => { delete it.adjust; }) }, "Zerar ajustes")));
+  box.append(selectField("Transição de entrada", it.transition || "cut", Object.entries(TRANS_NAMES), v => edit(() => { if (v === "cut") { delete it.transition; delete it.transitionDuration; } else { it.transition = v; it.transitionDuration ??= 0.2; } })));
+  if (it.transition) box.append(numField("Duração da transição (s)", it.transitionDuration || 0.2, v => edit(() => { it.transitionDuration = r3(clamp(v, 0.05, 1)); }), { step: 0.05, min: 0.05, max: 1 }));
+}
 function renderInspector() {
   const box = $("#inspector"); box.textContent = ""; const p = P(); if (!p) return;
   const it = selectedItem();
   const edit = fn => commit(fn);
+  if (it && state.selected.type === "overlay") return overlayInspector(box, it);
   if (it && state.selected.type === "clip") {
     const m = media(it.mediaId);
     const idx = p.clips.indexOf(it);
@@ -506,6 +730,7 @@ function renderInspector() {
       if (m?.hasAudio) box.append(rangeField("Volume do som do clipe", it.volume ?? 1, (v, live) => { it.volume = v; if (live) applyFrame(state.t, state.playing); }, { max: 2 }));
     }
     box.append(el("div", { class: "field" }, el("label", {}, "Duração na timeline"), el("b", {}, clipLen(it).toFixed(3) + " s · " + Math.round(clipLen(it) * p.fps) + " quadros")));
+    clipLookInspector(box, it);
     box.append(el("div", { class: "btnrow" },
       el("button", { onclick: split }, "✂ Dividir (S)"), el("button", { onclick: duplicateSelected }, "Duplicar"),
       el("button", { onclick: () => moveClip(idx, idx - 1) }, "← Mover"), el("button", { onclick: () => moveClip(idx, idx + 2) }, "Mover →"),
@@ -584,7 +809,7 @@ function renderAll() {
   const frame = $("#frame");
   frame.style.aspectRatio = p.width + "/" + p.height;
   frame.classList.toggle("contain", p.fit === "contain");
-  renderTimeline(); renderInspector(); renderPlayhead();
+  renderTimeline(); renderInspector(); renderPlayhead(); renderLayers(state.t);
   $("#undoButton").disabled = !state.undo.length; $("#redoButton").disabled = !state.redo.length;
 }
 
@@ -596,6 +821,7 @@ function bind() {
   $("#stepBack").onclick = () => { pause(); seek(state.t - frameDur()); };
   $("#stepFwd").onclick = () => { pause(); seek(state.t + frameDur()); };
   $("#splitButton").onclick = split;
+  $("#addTextButton").onclick = addTextOverlay;
   $("#undoButton").onclick = () => { if (state.undo.length) { state.redo.push(snapshot()); restore(state.undo.pop()); } };
   $("#redoButton").onclick = () => { if (state.redo.length) { state.undo.push(snapshot()); restore(state.redo.pop()); } };
   $("#renderButton").onclick = startRender;
@@ -620,6 +846,10 @@ function bind() {
       const id = e.dataTransfer.getData("text/mediaforge-media"); const m = media(id); if (!m) return;
       e.preventDefault();
       const sec = (e.clientX - lane.getBoundingClientRect().left) / state.zoom;
+      if (lane.dataset.lane === "overlay") {
+        if (m.kind !== "image") return toast("Na faixa de camadas vão imagens; use T+ Texto para texto.", true);
+        const before = state.t; state.t = Math.max(0, snap(sec)); addImageOverlay(m); state.t = before; return;
+      }
       if (lane.dataset.lane === "video") {
         if (m.kind === "audio") return toast("Áudio vai nas faixas de música/SFX/voz.", true);
         const starts = clipStarts(); let idx = P().clips.length;
@@ -654,6 +884,7 @@ function bind() {
     const k = e.key.toLowerCase();
     if (k === " ") { e.preventDefault(); state.playing ? pause() : play(); }
     else if (k === "s" && !e.ctrlKey && !e.metaKey) { e.preventDefault(); split(); }
+    else if (k === "t" && !e.ctrlKey && !e.metaKey) { e.preventDefault(); addTextOverlay(); }
     else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSelected(); }
     else if (k === "arrowleft") { e.preventDefault(); pause(); seek(state.t - (e.shiftKey ? 1 : frameDur())); }
     else if (k === "arrowright") { e.preventDefault(); pause(); seek(state.t + (e.shiftKey ? 1 : frameDur())); }
@@ -675,6 +906,8 @@ async function boot() {
   bind();
   try {
     const st = await api("/status");
+    state.fonts = st.fonts || [];
+    await Promise.all(state.fonts.map(f => { try { const ff = new FontFace(f.family, "url(" + f.url + ")", { weight: String(f.weight) }); document.fonts.add(ff); return ff.load().catch(() => {}); } catch { return null; } }));
     const pill = $("#serverState");
     pill.textContent = st.renderer.online ? "● render online" : "render indisponível";
     pill.className = "pill " + (st.renderer.online ? "ok" : "bad"); pill.title = st.renderer.message;

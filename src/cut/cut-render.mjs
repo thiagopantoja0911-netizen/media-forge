@@ -8,6 +8,7 @@ import { createReadStream } from "node:fs";
 import { mkdir, rm, writeFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { runFfmpeg, probeMedia, ffmpegAvailable } from "./cut-media-tools.mjs";
+import { buildAss, imageOverlayGraph, FONTS_DIR } from "./cut-overlays.mjs";
 import {
   getMedia, getProject, mediaFilePath, newId, saveRender, getRender, listRenders,
   renderFilePath, rendersDir, httpError, projectDuration, ID
@@ -35,8 +36,33 @@ function atempoChain(speed) {
   return parts;
 }
 
+export const COLOR_FILTERS = Object.freeze({
+  vivid: "eq=saturation=1.35:contrast=1.06",
+  warm: "colorbalance=rs=0.08:gs=0.02:bs=-0.08:rm=0.05:bm=-0.05,eq=saturation=1.08",
+  cool: "colorbalance=rs=-0.06:bs=0.08:rm=-0.04:bm=0.06",
+  bw: "hue=s=0,eq=contrast=1.12",
+  vintage: "curves=preset=vintage,eq=saturation=0.85",
+  cinema: "eq=contrast=1.12:saturation=0.9,colorbalance=rs=-0.04:bs=0.05:rh=0.06:bh=-0.05",
+  fade: "eq=contrast=0.85:brightness=0.04:saturation=0.8"
+});
+const DIP_COLOR = { "dip-black": "black", "dip-white": "white" };
+
+// Video filters for a clip's look and the transitions at its edges.
+// nextTransition is the transition of the following clip (its dip starts here).
+export function lookFilters({ clip, next, seconds }) {
+  const f = [];
+  if (clip.filter && COLOR_FILTERS[clip.filter]) f.push(COLOR_FILTERS[clip.filter]);
+  if (clip.adjust) f.push("eq=brightness=" + fmt(clip.adjust.brightness) + ":contrast=" + fmt(clip.adjust.contrast) + ":saturation=" + fmt(clip.adjust.saturation));
+  const tin = clip.transition, din = Math.min(clip.transitionDuration || 0.2, seconds / 2);
+  if (DIP_COLOR[tin]) f.push("fade=t=in:st=0:d=" + fmt(din) + ":color=" + DIP_COLOR[tin]);
+  if (tin === "flash") f.push("fade=t=in:st=0:d=" + fmt(din) + ":color=white");
+  const tout = next?.transition, dout = Math.min(next?.transitionDuration || 0.2, seconds / 2);
+  if (DIP_COLOR[tout]) f.push("fade=t=out:st=" + fmt(seconds - dout) + ":d=" + fmt(dout) + ":color=" + DIP_COLOR[tout]);
+  return f;
+}
+
 // Pure: ffmpeg args for one clip segment. Exported for tests.
-export function segmentArgs({ clip, media, project, output }) {
+export function segmentArgs({ clip, media, project, output, next }) {
   const fps = project.fps, W = project.width, H = project.height;
   const speed = clip.speed || 1;
   const frames = clipFrames(clip, fps);
@@ -56,7 +82,7 @@ export function segmentArgs({ clip, media, project, output }) {
     ? "scale=" + W + ":" + H + ":force_original_aspect_ratio=decrease:flags=bicubic,pad=" + W + ":" + H + ":(ow-iw)/2:(oh-ih)/2:color=black"
     : "scale=" + W + ":" + H + ":force_original_aspect_ratio=increase:flags=bicubic,crop=" + W + ":" + H;
   const v = ["[0:v]setpts=(PTS-STARTPTS)/" + fmt(speed), fit, "fps=" + fps, "setsar=1", "format=yuv420p",
-    "trim=end_frame=" + frames, "setpts=PTS-STARTPTS[v]"].join(",");
+    "trim=end_frame=" + frames, "setpts=PTS-STARTPTS", ...lookFilters({ clip, next, seconds })].join(",") + "[v]";
   const aSrc = useClipAudio ? "[0:a]" : "[1:a]";
   const a = [aSrc + "asetpts=PTS-STARTPTS",
     ...(useClipAudio ? atempoChain(speed) : []),
@@ -72,7 +98,7 @@ export function segmentArgs({ clip, media, project, output }) {
 }
 
 // Pure: ffmpeg args for the final mix. tracks carry their media records.
-export function finalArgs({ joined, tracks, project, duration, output }) {
+export function finalArgs({ joined, tracks, project, duration, output, images = [], assPath = null }) {
   const args = ["-y", "-v", "error", ...IN, "-i", joined];
   const chains = [];
   const labels = ["[0:a]"];
@@ -94,8 +120,29 @@ export function finalArgs({ joined, tracks, project, duration, output }) {
     ? labels.join("") + "amix=inputs=" + labels.length + ":duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=disabled,"
     : "[0:a]";
   chains.push(mix + "apad,atrim=end_sample=" + samples + ",asetpts=PTS-STARTPTS[aout]");
-  args.push("-filter_complex", chains.join(";"), "-map", "0:v", "-map", "[aout]",
-    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", String(SAMPLE_RATE), "-ac", "2",
+  // Visual layers: re-encode video only when there is something to draw.
+  let videoMap = "0:v", videoCodec = ["-c:v", "copy"];
+  if (images.length || assPath) {
+    const first = tracks.length + 1;
+    const imgs = images.map((img, k) => {
+      args.push(...IN, "-loop", "1", "-framerate", String(project.fps), "-t", fmt(duration + 0.1), "-i", mediaFilePath(img.media));
+      return { o: img.o, inputIndex: first + k };
+    });
+    const g = imageOverlayGraph({ project, images: imgs, inLabel: "[0:v]" });
+    chains.push(...g.chains);
+    let label = g.out;
+    if (assPath) {
+      const esc = p => p.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'").replace(/,/g, "\\,");
+      chains.push((label === "[0:v]" ? "[0:v]" : label) + "ass=filename=" + esc(assPath) + ":fontsdir=" + esc(FONTS_DIR) + "[vtxt]");
+      label = "[vtxt]";
+    }
+    chains.push(label + "format=yuv420p,trim=end_frame=" + Math.round(duration * project.fps) + "[vout]");
+    videoMap = "[vout]";
+    videoCodec = ["-c:v", "libx264", "-preset", preset(), "-crf", "19", "-pix_fmt", "yuv420p", "-profile:v", "high",
+      "-x264-params", "threads=" + threads() + ":lookahead-threads=1", "-r", String(project.fps)];
+  }
+  args.push("-filter_complex", chains.join(";"), "-map", videoMap, "-map", "[aout]",
+    ...videoCodec, "-c:a", "aac", "-b:a", "192k", "-ar", String(SAMPLE_RATE), "-ac", "2",
     "-movflags", "+faststart", "-threads", threads(), output);
   return args;
 }
@@ -176,7 +223,7 @@ async function processRender(id) {
     for (const [i, clip] of project.clips.entries()) {
       const media = await getMedia(clip.mediaId);
       const output = join(work, "seg-" + String(i).padStart(4, "0") + ".mkv");
-      const { args, seconds } = segmentArgs({ clip, media, project, output });
+      const { args, seconds } = segmentArgs({ clip, media, project, output, next: project.clips[i + 1] });
       const label = "Clipe " + (i + 1) + "/" + project.clips.length;
       await progress(2 + (done / total) * 83, label, true);
       await runFfmpeg(args, { signal: controller.signal, onTime: t => { progress(2 + ((done + Math.min(t, seconds)) / total) * 83, label); } });
@@ -191,9 +238,17 @@ async function processRender(id) {
     const exactDuration = project.clips.reduce((s, c) => s + clipFrames(c, project.fps), 0) / project.fps;
     const tracks = [];
     for (const t of project.tracks) if (t.start < exactDuration) tracks.push({ ...t, media: await getMedia(t.mediaId) });
-    await progress(90, tracks.length ? "Mixando " + tracks.length + " faixa(s) de áudio" : "Finalizando áudio", true);
+    const overlays = (project.overlays || []).filter(o => o.start < exactDuration);
+    const images = [];
+    for (const o of overlays) if (o.type === "image") images.push({ o, media: await getMedia(o.mediaId) });
+    let assPath = null;
+    if (overlays.some(o => o.type === "text")) {
+      assPath = join(work, "text.ass");
+      await writeFile(assPath, buildAss(project, overlays));
+    }
+    await progress(90, overlays.length ? "Aplicando " + overlays.length + " camada(s) e áudio" : tracks.length ? "Mixando " + tracks.length + " faixa(s) de áudio" : "Finalizando áudio", true);
     const tmpOut = join(work, "final.mp4");
-    await runFfmpeg(finalArgs({ joined, tracks, project, duration: exactDuration, output: tmpOut }),
+    await runFfmpeg(finalArgs({ joined, tracks, project, duration: exactDuration, output: tmpOut, images, assPath }),
       { signal: controller.signal, onTime: t => { progress(90 + Math.min(1, t / exactDuration) * 8, null); } });
     const info = await probeMedia(tmpOut);
     if (!info.hasVideo || !info.hasAudio) throw Object.assign(new Error("Arquivo final sem vídeo ou sem áudio."), { code: "QA_FAILED" });

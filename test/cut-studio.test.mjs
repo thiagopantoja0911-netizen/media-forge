@@ -14,6 +14,7 @@ const R = await import("../src/cut/cut-render.mjs");
 const T = await import("../src/cut/cut-media-tools.mjs");
 const M = await import("../src/cut/cut-mcp.mjs");
 const H = await import("../src/cut/cut-http.mjs");
+const O = await import("../src/cut/cut-overlays.mjs");
 
 const hasFfmpeg = T.ffmpegAvailable();
 const ffmpeg = () => T.mediaBinaries().ffmpegPath;
@@ -78,6 +79,26 @@ test("final args: delays and mixes tracks without normalization", () => {
   assert.ok(args.includes("copy"));
 });
 
+test("overlays: text sanitized, image must be an image, fonts sized by libass box", async () => {
+  const base = S.makeCutProject({});
+  const img = { id: "d".repeat(32), kind: "image", duration: null, hasVideo: true, hasAudio: false };
+  const look = async id => id === img.id ? img : lookup(id);
+  const p = await S.normalizeCutProject({ ...base, clips: [], overlays: [
+    { type: "text", text: "Oi {\\b1}\nmundo", start: 1, end: 3, font: "poppins", size: 0.05, animIn: "pop", animOut: "slide-up" },
+    { type: "image", mediaId: img.id, start: 0, end: 2, width: 0.3, animIn: "typewriter" }] }, look);
+  assert.equal(p.overlays[0].text, "Oi b1\nmundo");
+  assert.equal(p.overlays[1].animIn, "typewriter"); // ignored for images at render time, kept valid
+  await assert.rejects(S.normalizeCutProject({ ...base, clips: [], overlays: [{ type: "image", mediaId: fakeMedia.audio.id, start: 0, end: 1 }] }, look), e => e.code === "OVERLAY_NOT_IMAGE");
+  const ass = O.buildAss({ width: 1080, height: 1920 }, p.overlays);
+  assert.match(ass, /PlayResY: 1920/);
+  assert.match(ass, /\\fnPoppins\\b1\\fs169/); // 0.05*1920*1.762
+  assert.match(ass, /\\fscx30\\fscy30/);
+  assert.match(ass, /\\move\(540,384,540,288/);
+  assert.match(ass, /Oi b1\\Nmundo/);
+  const dip = R.lookFilters({ clip: { filter: "bw", transition: "flash", transitionDuration: 0.2 }, next: { transition: "dip-black", transitionDuration: 0.3 }, seconds: 2 });
+  assert.deepEqual(dip, [R.COLOR_FILTERS.bw, "fade=t=in:st=0:d=0.2:color=white", "fade=t=out:st=1.7:d=0.3:color=black"]);
+});
+
 test("MCP catalog exposes cut tools with object schemas", () => {
   assert.equal(M.CUT_MCP_TOOLS.length, 12);
   for (const t of M.CUT_MCP_TOOLS) assert.equal(t.inputSchema.type, "object");
@@ -122,8 +143,12 @@ test("end to end: upload, edit via MCP, render on server", { skip: !hasFfmpeg &&
   assert.ok(a.thumbnail);
 
   const created = await M.executeCutMcp("cut_create_project", { title: "e2e", aspect_ratio: "9:16", fps: 30,
-    clips: [{ media_id: a.id, in: 0.2, out: 1.0 }, { media_id: b.id, in: 0, out: 1.0, speed: 2 }, { media_id: d.id, out: 0.5 }, { media_id: a.id, in: 2, out: 2.6 }],
-    tracks: [{ media_id: c.id, role: "sfx", start: 0.8 }, { media_id: a.id, role: "music", start: 0, volume: 0.3, fade_out: 0.5 }] });
+    clips: [{ media_id: a.id, in: 0.2, out: 1.0, filter: "vivid" }, { media_id: b.id, in: 0, out: 1.0, speed: 2, transition: "dip-white", transition_duration: 0.1, adjust: { brightness: 0.1, contrast: 1.2, saturation: 0.5 } }, { media_id: d.id, out: 0.5 }, { media_id: a.id, in: 2, out: 2.6 }],
+    tracks: [{ media_id: c.id, role: "sfx", start: 0.8 }, { media_id: a.id, role: "music", start: 0, volume: 0.3, fade_out: 0.5 }],
+    overlays: [{ type: "text", text: "Título", start: 0, end: 1.5, font: "anton", size: 0.07, anim_in: "pop", anim_out: "fade" },
+      { type: "text", text: "passo 1", start: 1, end: 2.2, box: true, box_color: "#F5B83D", anim_in: "typewriter", anim_out: "slide-up" },
+      { type: "image", media_id: d.id, start: 0.5, end: 2, x: 0.8, y: 0.3, width: 0.2, anim_in: "pop", anim_out: "slide-right" }] });
+  assert.equal(created.project.overlays.length, 3);
   const pid = created.project.projectId;
   assert.equal(created.project.durationSeconds, 2.4);
   const rendered = await M.executeCutMcp("cut_render", { project_id: pid, confirm_render: true });
@@ -136,4 +161,5 @@ test("end to end: upload, edit via MCP, render on server", { skip: !hasFfmpeg &&
   const status = await M.executeCutMcp("cut_get_render", { render_id: done.id });
   assert.match(status.render.download.url, /\/v1\/cut-download\//);
   await assert.rejects(S.deleteMedia(a.id), e => e.code === "MEDIA_IN_USE");
+  await assert.rejects(S.deleteMedia(d.id), e => e.code === "MEDIA_IN_USE"); // used as overlay
 });

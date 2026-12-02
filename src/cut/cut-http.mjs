@@ -5,13 +5,14 @@
 import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
 import {
-  LIMITS, FORMATS, startUpload, appendUploadChunk, finishUpload, discardUpload, uploadStatus,
+  LIMITS, FORMATS, FONTS, FILTERS, TRANSITIONS, ANIMS, startUpload, appendUploadChunk, finishUpload, discardUpload, uploadStatus,
   listMedia, getMedia, renameMedia, deleteMedia, mediaFilePath, mediaThumbPath,
   listProjects, createProject, getProject, updateProject, deleteProject,
   getRender, listRenders, renderFilePath, deleteRender, fileStat, httpError, ID, cleanupStaleUploads
 } from "./cut-store.mjs";
 import { requestRender, cancelRender, publicRender, recoverRenders, verifyRenderSignature, signedRenderUrl } from "./cut-render.mjs";
 import { ffmpegAvailable, mediaBinaries } from "./cut-media-tools.mjs";
+import { ensureSfxLibrary } from "./cut-sfx.mjs";
 
 const SECURITY = { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" };
 const STATIC = new Map([
@@ -29,7 +30,7 @@ let booted = false;
 export async function bootCutStudio() {
   if (booted) return;
   booted = true;
-  try { await cleanupStaleUploads(); await recoverRenders(); }
+  try { await cleanupStaleUploads(); await recoverRenders(); ensureSfxLibrary(); }
   catch (error) { console.error("[cut] boot recovery failed:", error?.message || error); }
 }
 
@@ -135,6 +136,14 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
     return true;
   }
   try {
+    const fontMatch = /^\/cortes\/fonts\/([A-Za-z0-9-]+\.(?:ttf|txt))$/.exec(path);
+    if (fontMatch && ["GET", "HEAD"].includes(request.method)) {
+      const allowed = new Set([...Object.values(FONTS).map(f => f.file)]);
+      if (!allowed.has(fontMatch[1]) && !/^OFL-[a-z]+\.txt$/.test(fontMatch[1])) throw httpError(404, "Fonte não encontrada.", "NOT_FOUND");
+      const body = await readFile(new URL("../../cut-studio/fonts/" + fontMatch[1], import.meta.url));
+      response.writeHead(200, { "content-type": fontMatch[1].endsWith(".ttf") ? "font/ttf" : "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "private, max-age=86400" });
+      return response.end(request.method === "HEAD" ? "" : body), true;
+    }
     if (STATIC.has(path)) {
       if (!["GET", "HEAD"].includes(request.method)) throw httpError(405, "Método não permitido.", "METHOD_NOT_ALLOWED");
       const [file, type] = STATIC.get(path);
@@ -147,7 +156,9 @@ export async function handleCutStudioHttp({ request, response, url, isAdminSessi
     const m = request.method;
     if (!["GET", "HEAD"].includes(m)) assertSameOrigin(request);
 
-    if (p[0] === "status" && m === "GET") return json(response, 200, { ok: true, renderer: cutHealth(), limits: LIMITS, formats: FORMATS }), true;
+    if (p[0] === "status" && m === "GET") return json(response, 200, { ok: true, renderer: cutHealth(), limits: LIMITS, formats: FORMATS,
+      fonts: Object.entries(FONTS).map(([id, f]) => ({ id, ...f, url: "/cortes/fonts/" + f.file })),
+      filters: [...FILTERS], transitions: [...TRANSITIONS], animations: [...ANIMS] }), true;
 
     // uploads
     if (p[0] === "uploads" && p.length === 1 && m === "POST") {
